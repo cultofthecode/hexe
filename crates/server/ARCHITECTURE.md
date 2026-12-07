@@ -22,7 +22,7 @@ src/
 
 - `lib.rs` and `rpc.rs` are cross-cutting. They know nothing about slice logic.
 - `rpc.rs` dispatch is the only place that lists every slice.
-- A handler takes typed params and returns `Result<Result, ErrorObject>`. _TBD: exact handler signature and shared state._
+- A handler takes typed params and returns `Result<T, ErrorObject>`, where `T` is the slice's result type (for example `InitializeResult`). _TBD: exact handler signature and shared state._
 
 ## Current state
 

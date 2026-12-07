@@ -12,7 +12,7 @@ hexe-client  ── WebSocket, JSON-RPC 2.0 ──▶  hexe-server
 ```
 
 - Transport: WebSocket at `ws://127.0.0.1:7420/ws`. One JSON-RPC message per text frame.
-- The client starts the `hexe-server` binary when no server listens on the default address.
+- Without a URL argument, the client starts the `hexe-server` binary when no server listens on the default address.
 
 ## Crate dependencies
 
