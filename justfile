@@ -21,7 +21,7 @@ lint:
 
 # Run all tests
 test:
-    cargo test --workspace --locked
+    RUSTFLAGS="-D warnings" cargo test --workspace --all-targets --locked
 
 # Run the same checks as CI
 ci:
