@@ -24,7 +24,6 @@ strip = true
 hexe-shared = { path = "crates/shared" }
 axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.54", features = ["macros", "net", "process", "rt-multi-thread", "time"] }
