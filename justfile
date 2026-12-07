@@ -17,11 +17,11 @@ fmt:
 
 # Run clippy with warnings as errors
 lint:
-    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy --workspace --all-targets --locked -- -D warnings
 
 # Run all tests
 test:
-    cargo test --workspace
+    cargo test --workspace --locked
 
 # Run the same checks as CI
 ci:
