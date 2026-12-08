@@ -24,3 +24,5 @@ just lint     # clippy, warnings as errors
 just test     # run tests
 just ci       # everything CI checks
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) before you open a pull request.
