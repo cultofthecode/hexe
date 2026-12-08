@@ -128,19 +128,38 @@ Follow the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) an
 
 ### 9.1 Commit messages
 
-Write commit messages in the [Conventional Commits](https://www.conventionalcommits.org/) format. Use the crate as the scope (`shared`, `server`, `client`, `docs`) when it helps:
+Write commit messages in the [gitmoji](https://gitmoji.dev/) format. Start the summary with the emoji that shows the intent of the change. Use the Unicode emoji, not the `:shortcode:`. Use the crate as the scope (`shared`, `server`, `client`, `docs`) when it helps:
 
 ```text
-<type>(<scope>): <imperative summary>
+<emoji> [(<scope>)] <imperative summary>
 
 <optional body that explains why the change was made>
 ```
 
 - **Examples:**
-  - `feat(shared): add heartbeat message variant to protocol`
-  - `fix(client): terminate local_server child process on exit`
-  - `test(server): add websocket reconnection test case`
-- **Allowed types:** `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`.
+  - `✨ (shared) Add heartbeat message variant to protocol`
+  - `🐛 (client) Terminate local_server child process on exit`
+  - `✅ (server) Add websocket reconnection test case`
+- **Common emojis:**
+
+  | Emoji | Use it for |
+  |-------|------------|
+  | ✨ | A new feature |
+  | 🐛 | A bug fix |
+  | 🚑️ | A critical hotfix |
+  | ♻️ | A refactor |
+  | ⚡️ | A performance improvement |
+  | ✅ | Tests |
+  | 📝 | Documentation |
+  | 🎨 | Code structure or formatting |
+  | 🔥 | Removed code or files |
+  | 🔧 | Configuration files |
+  | 👷 | CI |
+  | ⬆️ | A dependency upgrade |
+  | ➕ | A new dependency |
+  | ➖ | A removed dependency |
+
+  See [gitmoji.dev](https://gitmoji.dev/) for the full list.
 
 ### 9.2 Pull request checklist
 
