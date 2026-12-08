@@ -161,10 +161,19 @@ Write commit messages in the [gitmoji](https://gitmoji.dev/) format. Start the s
 
   See [gitmoji.dev](https://gitmoji.dev/) for the full list.
 
-### 9.2 Pull request checklist
+### 9.2 Pull request titles
+
+Name a pull request in the same gitmoji format as a commit message. The title becomes the commit message when the pull request is squash-merged:
+
+```text
+📝 (docs) Add contributing guide
+```
+
+### 9.3 Pull request checklist
 
 Check these items before you open a PR:
 
+- [ ] The PR title and the commit messages follow the gitmoji format.
 - [ ] The code follows `AGENTS.md` and `ARCHITECTURE.md`.
 - [ ] `just ci` passes.
 - [ ] `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` passes.
