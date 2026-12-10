@@ -1,6 +1,6 @@
 # Architecture
 
-Hexe is a suite of modules in one desktop client: **Hexe Code** (agentic development environment), **Hexe Boards** (boards and tasks), **Hexe Flow** (agent-based automations) and **Hexe Review** (code review). The codebase uses **Vertical Slice Architecture (VSA)**. Code is grouped by module and by feature, not by technical layer. Each slice owns one user workflow or capability from end to end.
+Hexe is a suite of modules in one desktop client: **Hexe Code** (agentic development environment), **Hexe Boards** (boards and tasks), **Hexe Flow** (agent-based automations) and **Hexe Review** (code review). **Hexe CLI** (`hexe`) is a second client that gives agents and people access to the modules from a terminal. The codebase uses **Vertical Slice Architecture (VSA)**. Code is grouped by module and by feature, not by technical layer. Each slice owns one user workflow or capability from end to end.
 
 In this file, **module** means a Hexe module such as Hexe Code. A Rust module is called a Rust module.
 
@@ -10,7 +10,7 @@ This file sets the rules for humans and coding agents. Read it before you add or
 
 - **Organize by feature, not by layer.** Do not create horizontal folders such as `services/`, `repositories/`, `models/`, `utils/` or `helpers/`.
 - **Modules group features.** Every feature belongs to one module (`code`, `boards`, `flow`, `review`) or to the suite itself (settings, account).
-- **One slice, one path, every crate.** A feature that crosses the wire has the same `<module>/<feature>` path in `hexe-shared`, `hexe-server` and `hexe-client`.
+- **One slice, one path, every crate.** A feature that crosses the wire has the same `<module>/<feature>` path in `hexe-shared`, `hexe-server`, `hexe-client` and `hexe-cli`.
 - **Modules can move to their own server.** Today one server hosts every module. Write server code so any module can later run in a separate server without changes to the other modules.
 - **Local cohesion over early DRY.** Keep code in the slice even if another slice has a similar type. Extract shared code only after it repeats with a clear, stable invariant.
 - **Rust modules first, crates when earned.** Hexe modules and slices are Rust modules inside the existing crates. Move a Hexe module into its own crate only for a concrete reason, such as slow rebuilds or a separate server binary.
@@ -18,7 +18,7 @@ This file sets the rules for humans and coding agents. Read it before you add or
 
 ## 2. Workspace
 
-The workspace has three crates, split by process. Infrastructure lives at the crate root. Modules and their features live in `modules/`.
+The workspace has four crates, split by process. Infrastructure lives at the crate root. Modules and their features live in `modules/`.
 
 ```text
 hexe/
@@ -48,21 +48,30 @@ hexe/
     │   │           └── state.rs      # Slice-owned server state, if any
     │   └── tests/
     │       └── <module>_<feature>.rs  # End-to-end tests over a real WebSocket
-    └── client/                   # hexe-client: the single GPUI desktop app
+    ├── client/                   # hexe-client: the single GPUI desktop app
+    │   └── src/
+    │       ├── main.rs           # Starts GPUI and opens the window
+    │       ├── shell/            # Composition root: module rail, active module, layout, global keybindings, bridges/
+    │       ├── rpc.rs            # Connections to servers, one per endpoint (infrastructure)
+    │       ├── local_server.rs   # Starts a local server when needed
+    │       ├── features/<feature>/   # Suite-wide features: settings, account
+    │       └── modules/<module>/
+    │           ├── mod.rs        # Module root: its sidebar, its main pane, its action registration
+    │           └── features/<feature>/
+    │               ├── mod.rs        # Public slice API: view, actions, events
+    │               ├── actions.rs    # Typed GPUI actions
+    │               ├── state.rs      # Slice state held in an Entity
+    │               ├── handler.rs    # Pure validation and calls to the server
+    │               └── view.rs       # Render implementation and UI wiring
+    └── cli/                      # hexe-cli: the `hexe` binary for agents and people
         └── src/
-            ├── main.rs           # Starts GPUI and opens the window
-            ├── shell/            # Composition root: module rail, active module, layout, global keybindings, bridges/
-            ├── rpc.rs            # Connections to servers, one per endpoint (infrastructure)
-            ├── local_server.rs   # Starts a local server when needed
-            ├── features/<feature>/   # Suite-wide features: settings, account
+            ├── main.rs           # Parses the command line, runs the command, sets the exit code
+            ├── servers.rs        # Saved servers, the default server, --server; `hexe server …` (infrastructure)
+            ├── rpc.rs            # One connection to the chosen server (infrastructure)
+            ├── output.rs         # Text and --json output, exit codes (infrastructure)
             └── modules/<module>/
-                ├── mod.rs        # Module root: its sidebar, its main pane, its action registration
-                └── features/<feature>/
-                    ├── mod.rs        # Public slice API: view, actions, events
-                    ├── actions.rs    # Typed GPUI actions
-                    ├── state.rs      # Slice state held in an Entity
-                    ├── handler.rs    # Pure validation and calls to the server
-                    └── view.rs       # Render implementation and UI wiring
+                ├── mod.rs        # The module's subcommand: one variant per feature
+                └── features/<feature>.rs  # Arguments, request and output of one slice's commands
 ```
 
 Create only the files a slice needs. A server slice with one pure function can be a single `features/<feature>.rs`. A slice with distinct sub-flows can nest them as `features/<feature>/<sub_flow>/` with the same layout.
@@ -71,7 +80,7 @@ Create only the files a slice needs. A server slice with one pure function can b
 
 ### Current state
 
-The only feature today is the suite-level `initialize` handshake. It still lives in `shared/src/protocol.rs`, `server/src/rpc.rs` and `client/src/main.rs`. The client is still a command-line program, and GPUI is not a dependency yet. `APP_NAME` and the README still say "Hexe Code" where they mean the suite. Create the folders above when the first feature needs them, not before.
+The only feature today is the suite-level `initialize` handshake. It still lives in `shared/src/protocol.rs`, `server/src/rpc.rs` and `client/src/main.rs`. The client is still a command-line program, and GPUI is not a dependency yet. `APP_NAME` and the README still say "Hexe Code" where they mean the suite. `hexe-cli` does not exist yet. Create the folders above when the first feature needs them, not before.
 
 ## 3. Modules
 
@@ -89,6 +98,7 @@ The client is one window. A narrow **module rail** switches between modules. Eac
 - Every method name starts with its module: `code/…`, `boards/…`, `flow/…`, `review/…`. `rpc.rs` handles the suite-level `initialize` and routes everything else by prefix to `modules/<module>/mod.rs`.
 - The client's `rpc.rs` keeps one connection per server endpoint. Each module knows the endpoint it uses. Today every module uses the local server.
 - A board can live on the local server or on a remote Hexe server shared by a team. The client reaches both through the same `boards/…` protocol.
+- Hexe CLI talks to one server per command: the server given with `--server`, or else the default server set with `hexe server use`. It uses the same JSON-RPC protocol as the desktop client.
 
 ### Dependencies between modules
 
@@ -105,7 +115,7 @@ Modules work together: Code picks tasks from Boards, Boards says which agent may
 
    This covers protocol types too: `protocol::code` may use `protocol::boards` types (for example `TaskId`), but not the reverse. Change this table on purpose, in its own commit. Never create a cycle.
 
-2. **Ports, not imports.** A module never imports another module's code, on the server or the client. When a module needs another module, it declares a **port** in its own code: a trait or an event, written in its own words. For example, Code declares a `TaskSource` trait for "give me the next task this agent may pick".
+2. **Ports, not imports.** A module never imports another module's code, on the server, the client or the CLI. When a module needs another module, it declares a **port** in its own code: a trait or an event, written in its own words. For example, Code declares a `TaskSource` trait for "give me the next task this agent may pick".
 
 3. **Bridges in the composition root.** The composition root implements each port with the other module in a **bridge**: `server/src/bridges/` on the server, `client/src/shell/bridges/` on the client. One file per pair, named `<consumer>_<provider>.rs`. A bridge holds translation only, no feature logic. Today a server bridge calls the other module in the same process. When the modules run on different servers, the bridge calls the other server over JSON-RPC, and neither module changes.
 
@@ -212,13 +222,24 @@ Skip this step if the slice does not cross the wire.
 
 The client connections in `crate::rpc` do not exist yet. The first GPUI slice that talks to a server must add them there, together with the code that runs the `tokio` runtime `tokio-tungstenite` needs next to the GPUI executor. It does not belong inside a slice.
 
-### Step 5: Test the slice
+### Step 5: Implement the CLI side (`hexe-cli`)
+
+Skip this step if agents and people have no need for the slice from a terminal.
+
+1. **Command.** The command path follows the method name: `<module>/<feature>/<action>` becomes `hexe <module> <feature> <action>`, for example `hexe boards tasks move`. Add the feature to the module's subcommand in `modules/<module>/mod.rs`.
+2. **Arguments.** Turn the arguments into the slice's `<Method>Params` from `hexe_shared::protocol::<module>::<feature>`. Send one request through `crate::rpc`. A command never opens its own socket and never chooses the server itself.
+3. **No domain logic.** The server owns validation and domain rules. A command only turns arguments into a request and the result into output.
+4. **Output.** Print text for people by default. With `--json`, print the `<Method>Result` as JSON. Agents depend on the JSON output, the arguments and the exit codes, so a change to them is a breaking change, like a change to the wire format.
+5. **Errors.** Print errors to stderr and exit with a non-zero code. Use the exit codes defined in `output.rs`.
+
+### Step 6: Test the slice
 
 1. Unit-test handlers in a `#[cfg(test)] mod tests` at the bottom of the file. Use `use super::*;`.
 2. Name tests after the behavior: `initialize_rejects_other_protocol_version`. Separate arrange, act and assert with blank lines.
 3. Add end-to-end server tests in `crates/server/tests/<module>_<feature>.rs`. Start a server on `127.0.0.1:0` and talk to it over a real WebSocket, as `tests/websocket.rs` does.
 4. Add `#[gpui::test]` tests in `view.rs` only to check action dispatch, focus or state-to-UI reactivity.
-5. Tests run on Linux, macOS and Windows in CI. Do not hard-code paths, ports or executable suffixes.
+5. Unit-test CLI commands: arguments to params, and result to text and `--json` output.
+6. Tests run on Linux, macOS and Windows in CI. Do not hard-code paths, ports or executable suffixes.
 
 ## 5. Code standards
 
@@ -242,6 +263,7 @@ These apply to every slice.
 | State | Keep state inside the slice that owns it. | Create a global `AppState` or `ServerState` that holds every feature's fields. |
 | Shared code | Put true primitives in infrastructure: the RPC envelope, connections, suite-wide error codes. | Turn infrastructure into a `utils/`, `services/` or `common/` dumping ground. |
 | Shell | Keep `shell/` to the window, module rail, layout and global keybindings. | Put feature logic or feature-specific UI in the shell. |
+| CLI | Turn arguments into a request and the result into output. Keep `--json` output and exit codes stable. | Put domain rules in a command, or open a socket in a command. |
 | Main thread | Keep `Render::render` fast and declarative. | Do file, process or network I/O, or heavy CPU loops, in `render` or in synchronous handlers. |
 | Async server | Use async I/O and `spawn_blocking`. | Call blocking APIs inside an async handler. |
 | Slice size | Slice around a coherent user task. | Make a slice for a one-line toggle, or put unrelated workflows in one slice. |
@@ -255,5 +277,6 @@ These apply to every slice.
 - [ ] Validation and domain rules are free of GPUI and sockets, and have unit tests.
 - [ ] New server methods have an end-to-end test in `crates/server/tests/`.
 - [ ] Client I/O runs in the background and updates state with `cx.notify()`. Server code never blocks the async runtime.
+- [ ] Agents can use the feature through `hexe-cli`, with `--json` output and unit tests, if they need it.
 - [ ] New dependencies are declared in the workspace `Cargo.toml`.
 - [ ] `just ci` passes.
