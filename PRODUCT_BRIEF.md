@@ -28,7 +28,7 @@ Solo developers and small teams.
 The value of the suite is in the links between the modules:
 
 - **Boards and Code.** A task can say which agent may pick it up. Agents in Hexe Code pick tasks from a board, also automatically.
-- **Flow and everything.** A flow starts on a trigger and acts on the other modules. Triggers include pull request events, a schedule and a received email. The full list of triggers and actions is designed when work on Hexe Flow starts.
+- **Flow and everything.** A flow starts on a trigger and acts on the other modules. Triggers include pull request events, a schedule and a received email. The full list of triggers and actions is designed when work on Hexe Flow starts. **Open:** a software factory on the server can replace or reshape Hexe Flow. See Open questions.
 - **Review and the rest.** Review takes changes from Hexe Code sessions and from other people's pull requests. **Open:** how a review links to its task in Boards.
 
 ## 4. Agents
@@ -75,4 +75,8 @@ Hexe CLI (`hexe`) is a command-line client for Hexe servers. It is not a module.
 
 ## 9. Open questions
 
-1. **Business model.** Not decided yet.
+1. **Business model.** Not decided yet. A shared server for teams can support paid subscriptions.
+2. **Software factory.** The Hexe server holds the configuration of a software factory: agents, automations, gates that wait for a person, and scorers that grade the results. Every client edits it: the desktop app and Hexe CLI. The server is the center of Hexe, and the clients connect to it. This can replace Hexe Flow or change it into the module that edits and runs the factory. To validate the idea, build one flow end to end: a task in Hexe Boards, a Hexe Code agent implements it, a gate in Hexe Review approves it.
+3. **Open Factory Spec.** The [Open Factory Spec](https://www.warp.dev/open-source/open-factory-spec) (OFS) describes a software factory as files in a repository. It is at version 0.1 and Warp maintains it. Proposal: Hexe has its own factory model based on the OFS concepts, and can import and export OFS files. Fields that only Hexe uses go under the `x-hexe` extension key. Then a change to OFS does not break Hexe.
+4. **Where agents run for a team.** Today Hexe Code runs agents on the user's machine. A factory on a team server needs a place to run agents for the whole team: the server, remote machines or the machines of the team members. Decide this before the team features.
+5. **Claude subscriptions on a shared server.** Check the current Anthropic terms for products built on the Claude Agent SDK. They can require API keys instead of a Claude subscription, mainly when one server runs agents for more than one person. The answer can change section 4.
