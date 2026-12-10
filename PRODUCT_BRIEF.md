@@ -17,6 +17,8 @@ Hexe is a complete agentic development environment (ADE) for the desktop. It cov
 
 More modules can join later. See [ARCHITECTURE.md](ARCHITECTURE.md) for how modules are built.
 
+Next to the modules, **Hexe CLI** (`hexe`) gives access to every module from a terminal. See section 5.
+
 ## 2. Who it is for
 
 Solo developers and small teams.
@@ -35,9 +37,24 @@ The value of the suite is in the links between the modules:
 - **Next: Codex.**
 - Hexe Code is built so that more agents can be added later.
 
-## 5. Product shape
+## 5. Hexe CLI
 
-- **One desktop app.** A narrow rail switches between the modules. Each module has its own sidebar and main pane.
+Hexe CLI (`hexe`) is a command-line client for Hexe servers. It is not a module. It is a second client next to the desktop app.
+
+- **Made for agents.** Agents act on Hexe through Hexe CLI instead of an MCP server. A command has fixed arguments, a fixed output and a fixed exit code, so its result is predictable. People can use it too.
+- **Covers the modules.** For example, an agent can create, move and assign tasks in Hexe Boards, and leave comments or approve changes in Hexe Review. Every action an agent needs in a module has a command.
+- **Servers.** Hexe CLI works with servers the way `gh` works with hosts:
+  - `hexe server add <name> <url>` saves a server. The local server is always saved as `local`.
+  - `hexe server use <name>` sets the default server. Commands use it when no server is given.
+  - `hexe server list` shows the saved servers and the default one.
+  - `--server <name>` on any command uses another server for that command only.
+- **Output.** Text for people by default. `--json` prints the result as JSON for agents.
+- **Open:** whether `hexe` starts a local server when none is running, as the desktop app does.
+- **Open:** how Hexe CLI signs in to a remote server. It follows the Boards sign-in.
+
+## 6. Product shape
+
+- **One desktop app and one CLI.** In the app, a narrow rail switches between the modules. Each module has its own sidebar and main pane.
 - **Local first.** The app starts a Hexe server on the user's machine when none is running. Hexe Code runs there, next to the user's files and processes.
 - **Shared when needed.** A board can live on the local server or on a remote Hexe server shared by a team. The client can connect to several servers at once.
 - **Users and access.** The Boards server stores users and handles sign-in and access. Details come later.
@@ -45,16 +62,17 @@ The value of the suite is in the links between the modules:
 - **Built with** Rust and GPUI.
 - **License.** Apache-2.0, for now.
 
-## 6. Roadmap
+## 7. Roadmap
 
 1. **First milestone.** In Hexe Code, start one Claude Code session on a local project and see its output live.
 2. **First goal.** A simple, usable Hexe Code. The structure is ready for more modules from the start.
 3. **Next.** Codex support, then Hexe Boards, Hexe Flow and Hexe Review. **Open:** order and scope.
+4. **Hexe CLI** grows with the modules. A module ships with the commands agents need to use it.
 
-## 7. Non-goals
+## 8. Non-goals
 
 - Hexe Boards does not connect to external trackers such as Jira or Linear.
 
-## 8. Open questions
+## 9. Open questions
 
 1. **Business model.** Not decided yet.
