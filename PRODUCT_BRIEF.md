@@ -10,7 +10,8 @@ Hexe is a complete agentic development environment (ADE) for the desktop. It cov
 
 | Module | What it does | Status |
 |--------|--------------|--------|
-| **Hexe Code** | Work with coding agents on a project: start them, watch them, steer them. | First goal |
+| **Hexe Factory** | The software factory: workers, automations, gates and scorers, configured on the server. A worker is an agent set up in the factory: its role, its model and its instructions. See Open questions. | First goal |
+| **Hexe Code** | Work with coding agents on a project: start them, watch them, steer them. | Next |
 | **Hexe Boards** | Plan the work: boards, tasks and users, in the style of Jira. Hexe serves the boards itself. | Planned |
 | **Hexe Flow** | Automations built on agents, in the style of n8n but made for Hexe. | Planned |
 | **Hexe Review** | Code review of your own and your agents' changes, and of other people's code, such as their pull requests. | Planned |
@@ -64,10 +65,13 @@ Hexe CLI (`hexe`) is a command-line client for Hexe servers. It is not a module.
 
 ## 7. Roadmap
 
-1. **First milestone.** In Hexe Code, start one Claude Code session on a local project and see its output live.
-2. **First goal.** A simple, usable Hexe Code. The structure is ready for more modules from the start.
-3. **Next.** Codex support, then Hexe Boards, Hexe Flow and Hexe Review. **Open:** order and scope.
-4. **Hexe CLI** grows with the modules. A module ships with the commands agents need to use it.
+Modules come in this order: **Hexe Factory**, then **Hexe Code**, then **Hexe Boards**. Each module is built server first, then client.
+
+1. **First goal.** Hexe Factory. **Open:** its first milestone and scope.
+2. **Next.** Hexe Code: start one Claude Code session on a local project and see its output live, then a simple, usable Hexe Code.
+3. **Then.** Hexe Boards.
+4. **Later.** Codex support, Hexe Flow and Hexe Review. **Open:** order and scope, and whether Hexe Factory replaces Hexe Flow.
+5. **Hexe CLI** grows with the modules. A module ships with the commands agents need to use it.
 
 ## 8. Non-goals
 
@@ -77,6 +81,6 @@ Hexe CLI (`hexe`) is a command-line client for Hexe servers. It is not a module.
 
 1. **Business model.** Not decided yet. A shared server for teams can support paid subscriptions.
 2. **Software factory.** The Hexe server holds the configuration of a software factory: agents, automations, gates that wait for a person, and scorers that grade the results. Every client edits it: the desktop app and Hexe CLI. The server is the center of Hexe, and the clients connect to it. This can replace Hexe Flow or change it into the module that edits and runs the factory. To validate the idea, build one flow end to end: a task in Hexe Boards, a Hexe Code agent implements it, a gate in Hexe Review approves it.
-3. **Open Factory Spec.** The [Open Factory Spec](https://www.warp.dev/open-source/open-factory-spec) (OFS) describes a software factory as files in a repository. It is at version 0.1 and Warp maintains it. Proposal: Hexe has its own factory model based on the OFS concepts, and can import and export OFS files. Fields that only Hexe uses go under the `x-hexe` extension key. Then a change to OFS does not break Hexe.
+3. **Open Factory Spec.** The [Open Factory Spec](https://www.warp.dev/open-source/open-factory-spec) (OFS) describes a software factory as files in a repository. It is at version 0.1 and Warp maintains it. **Decided:** Hexe has its own factory model. It keeps the ideas of OFS and reuses the solutions OFS has for the hard parts, but it does not follow the OFS format. **Open:** whether Hexe imports or exports OFS files.
 4. **Where agents run for a team.** Today Hexe Code runs agents on the user's machine. A factory on a team server needs a place to run agents for the whole team: the server, remote machines or the machines of the team members. Decide this before the team features.
 5. **Claude subscriptions on a shared server.** Check the current Anthropic terms for products built on the Claude Agent SDK. They can require API keys instead of a Claude subscription, mainly when one server runs agents for more than one person. The answer can change section 4.
