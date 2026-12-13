@@ -83,7 +83,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 RUSTFLAGS="-D warnings" cargo test --workspace --all-targets --locked
 ```
 
-CI runs the tests on Linux, macOS and Windows.
+CI runs the tests on Linux and macOS.
 
 ## 6. Rust coding standards
 
@@ -116,7 +116,7 @@ Follow the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) an
 
 - **Unit tests:** Put unit tests in a `#[cfg(test)] mod tests` block at the bottom of the file they test, for example JSON-RPC parsing in `crates/shared/src/jsonrpc.rs` or request handling in `crates/runner/src/rpc.rs`.
 - **End-to-end tests:** Put local socket and client-runner tests in `crates/runner/tests/`, as `crates/runner/tests/initialize.rs` does. New slices use `crates/runner/tests/<feature>.rs`. Keep runner logic in `crates/runner/src/lib.rs` so tests can start runners in process.
-- **Deterministic tests:** Bind test runners to a temporary socket with a unique name, never to the user's default socket and never to a network port. Use synchronization primitives instead of fixed sleeps. Do not rely on network access. Do not hard-code paths or executable suffixes.
+- **Deterministic tests:** Bind test runners to a temporary socket with a unique name, never to the user's default socket and never to a network port. Use synchronization primitives instead of fixed sleeps. Do not rely on network access. Do not hard-code paths.
 - **Bug fix tests:** Every bug fix PR includes a regression test that fails without the fix.
 
 ## 8. Documentation rules

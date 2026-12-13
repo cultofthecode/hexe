@@ -44,7 +44,7 @@ The first module and the first step of the ADE.
 - **One desktop app.** A narrow rail switches between the modules. Each module has its own sidebar and main pane.
 - **Local first.** Hexe Runner runs on the user's machine, next to the user's files and processes.
 - **Services later.** Later modules can run as services, on a server or on your own machine. A service runs the same way in both places: the same binary, the same configuration, the same steps. There is no special local mode. The desktop app will connect to several services and runners.
-- **Platforms.** macOS, Linux and Windows.
+- **Platforms.** macOS and Linux. Windows is not planned for now.
 - **Built with** Rust and GPUI.
 - **License.** Apache-2.0, for now.
 

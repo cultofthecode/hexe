@@ -5,12 +5,12 @@ use std::error::Error;
 use hexe_shared::APP_NAME;
 use hexe_shared::jsonrpc::{Request, RequestId, Response};
 use hexe_shared::protocol::{INITIALIZE, InitializeParams, InitializeResult, PROTOCOL_VERSION};
-use interprocess::local_socket::tokio::Stream;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let socket_path = local_runner::socket_path()?;
+    let socket_path = local_runner::socket_path();
     let _local_runner = local_runner::ensure_running(&socket_path).await?;
     let mut connection = BufReader::new(local_runner::connect(&socket_path).await?);
     let result = initialize(&mut connection).await?;
@@ -25,7 +25,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 /// Performs the protocol handshake with the runner.
 async fn initialize(
-    connection: &mut BufReader<Stream>,
+    connection: &mut BufReader<UnixStream>,
 ) -> Result<InitializeResult, Box<dyn Error>> {
     let params = InitializeParams {
         protocol_version: PROTOCOL_VERSION,
@@ -42,7 +42,7 @@ async fn initialize(
 
 /// Sends a request as one line and reads the next line as its response.
 async fn call(
-    connection: &mut BufReader<Stream>,
+    connection: &mut BufReader<UnixStream>,
     request: &Request,
 ) -> Result<Response, Box<dyn Error>> {
     let line = serde_json::to_string(request)? + "\n";

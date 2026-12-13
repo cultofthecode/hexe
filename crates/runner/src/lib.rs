@@ -5,9 +5,8 @@
 mod rpc;
 mod socket;
 
-use interprocess::local_socket::tokio::{Listener, Stream};
-use interprocess::local_socket::traits::tokio::Listener as _;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
 
 pub use socket::{bind, default_path};
 
@@ -16,16 +15,16 @@ pub use socket::{bind, default_path};
 /// # Errors
 ///
 /// Returns the error that stopped the listener from accepting connections.
-pub async fn serve(listener: Listener) -> std::io::Result<()> {
+pub async fn serve(listener: UnixListener) -> std::io::Result<()> {
     loop {
-        let connection = listener.accept().await?;
+        let (connection, _) = listener.accept().await?;
         tokio::spawn(handle_connection(connection));
     }
 }
 
 /// Answers each request line until the client disconnects.
-async fn handle_connection(connection: Stream) {
-    let (reader, mut writer) = tokio::io::split(connection);
+async fn handle_connection(connection: UnixStream) {
+    let (reader, mut writer) = connection.into_split();
     let mut lines = BufReader::new(reader).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let reply = rpc::handle_text(&line) + "\n";

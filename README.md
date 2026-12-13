@@ -10,7 +10,7 @@ An Agentic Development Environment written in Rust.
 | `hexe-runner` | `crates/runner` | Hexe Runner, the process that runs agents |
 | `hexe-shared` | `crates/shared` | Code shared by client and runner |
 
-Hexe Runner listens on a local socket, never on a network port. On macOS and Linux it is a Unix socket (`hexe-runner.sock`, mode `0600`) in `$XDG_RUNTIME_DIR`, or in the temporary directory when that is not set. The directory must be private to the user. On Windows it is the named pipe `\\.\pipe\hexe-runner-<user name>`, which only the current user can open.
+Hexe runs on macOS and Linux. Hexe Runner listens on a Unix socket, never on a network port: `hexe-runner.sock`, mode `0600`, in `$XDG_RUNTIME_DIR`, or in the temporary directory when that is not set. The directory must be private to the user.
 
 ## Development
 

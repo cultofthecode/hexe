@@ -11,9 +11,5 @@ workspace = true
 [dependencies]
 hexe-shared.workspace = true
 tokio.workspace = true
-interprocess.workspace = true
 serde_json.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-widestring.workspace = true
 
