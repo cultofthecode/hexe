@@ -6,6 +6,8 @@ In this file, **module** means a Hexe module such as Hexe Code. A Rust module is
 
 This file sets the rules for humans and coding agents. Read it before you add or change a feature.
 
+This file describes the target design. The code may not match it yet; open issues track the gap. Write new code to this file, and leave existing code that differs to the issue that changes it.
+
 ## 1. Principles
 
 - **Organize by feature, not by layer.** Do not create horizontal folders such as `services/`, `repositories/`, `models/`, `utils/` or `helpers/`.
@@ -60,13 +62,7 @@ hexe/
                     └── view.rs       # Render implementation and UI wiring
 ```
 
-Create only the files a slice needs. A slice with one pure function can be a single `<feature>.rs`.
-
-### Current state
-
-The only feature today is the suite-level `initialize` handshake. It still lives in `shared/src/protocol.rs`, `server/src/rpc.rs` and `client/src/main.rs`. The client is still a command-line program, and GPUI is not a dependency yet. `APP_NAME` and the README still say "Hexe Code" where they mean the suite.
-
-The runner is still called `hexe-server` (`crates/server`). It listens for WebSocket connections on TCP `127.0.0.1:7420`, and the client starts it from `client/src/local_server.rs`. Renaming it to `hexe-runner` and moving it to the local socket is the first runner task. That task also decides how messages are framed on the socket. Create the folders above when the first feature needs them, not before.
+Create only the files a slice needs. A slice with one pure function can be a single `<feature>.rs`. Create the folders above when the first feature needs them, not before.
 
 ## 3. Runtime
 
