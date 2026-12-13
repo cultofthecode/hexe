@@ -16,9 +16,8 @@ use hexe_shared::{APP_NAME, RUNNER_NAME};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::net::unix::OwnedWriteHalf;
 use tokio::runtime::{Builder, Handle};
 use tokio::sync::{mpsc, oneshot};
 
@@ -57,6 +56,12 @@ impl Runtime {
             handle,
             _shutdown: shutdown,
         })
+    }
+
+    /// Runs `f` inside the runtime's context, for tokio calls that must be made there.
+    pub fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _context = self.handle.enter();
+        f()
     }
 
     /// Runs `future` on the runtime. The returned channel delivers its output and can be awaited
@@ -252,8 +257,18 @@ impl std::error::Error for CallError {}
 impl Connection {
     /// Starts the I/O of a connection over `stream`. Must be called on the [`Runtime`].
     pub fn open(stream: UnixStream) -> Self {
+        let (reader, writer) = stream.into_split();
+        Self::over(reader, writer)
+    }
+
+    /// Starts the I/O of a connection that reads responses from `reader` and writes requests to
+    /// `writer`. Must be called on the [`Runtime`].
+    fn over(
+        reader: impl AsyncRead + Unpin + Send + 'static,
+        writer: impl AsyncWrite + Unpin + Send + 'static,
+    ) -> Self {
         let (calls, receiver) = mpsc::unbounded_channel();
-        tokio::spawn(run(stream, receiver));
+        tokio::spawn(run(reader, writer, receiver));
         Self { calls }
     }
 
@@ -302,13 +317,16 @@ impl Connection {
 }
 
 /// Sends each call as one line and hands each response line to its caller, until the endpoint
-/// closes the connection, sends a line that is not a response to a numeric request id, or every
-/// [`Connection`] is dropped. Writing runs in its own task, so a full socket buffer never stops
+/// closes the connection, sends a line that is not a response to a numeric request id, a write
+/// fails, or every [`Connection`] is dropped. Writing runs in its own task, so a full socket buffer never stops
 /// the reading of responses.
-async fn run(stream: UnixStream, mut calls: mpsc::UnboundedReceiver<Call>) {
-    let (reader, writer) = stream.into_split();
+async fn run(
+    reader: impl AsyncRead + Unpin,
+    writer: impl AsyncWrite + Unpin + Send + 'static,
+    mut calls: mpsc::UnboundedReceiver<Call>,
+) {
     let (outgoing, to_write) = mpsc::unbounded_channel();
-    tokio::spawn(write_lines(writer, to_write));
+    let mut writing = tokio::spawn(write_lines(writer, to_write));
     let mut lines = BufReader::new(reader).lines();
     let mut pending = Pending::default();
     loop {
@@ -325,12 +343,16 @@ async fn run(stream: UnixStream, mut calls: mpsc::UnboundedReceiver<Call>) {
                     break;
                 }
             }
+            _ = &mut writing => break,
         }
     }
 }
 
 /// Writes each line to the endpoint until the connection fails or no more lines come.
-async fn write_lines(mut writer: OwnedWriteHalf, mut lines: mpsc::UnboundedReceiver<String>) {
+async fn write_lines(
+    mut writer: impl AsyncWrite + Unpin,
+    mut lines: mpsc::UnboundedReceiver<String>,
+) {
     while let Some(line) = lines.recv().await {
         if writer.write_all(line.as_bytes()).await.is_err() {
             break;
@@ -560,6 +582,21 @@ mod tests {
         endpoint.writer.write_all(line.as_bytes()).await.unwrap();
 
         assert!(matches!(call.await.unwrap(), Err(CallError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn call_fails_when_writing_to_the_endpoint_fails() {
+        let (reader, _open_peer) = tokio::io::duplex(64);
+        let (writer, closed_peer) = tokio::io::duplex(64);
+        drop(closed_peer);
+        let connection = Connection::over(reader, writer);
+
+        let result =
+            tokio::time::timeout(Duration::from_secs(5), connection.call::<Value>("echo", ()))
+                .await
+                .expect("the call hung after a failed write");
+
+        assert!(matches!(result, Err(CallError::Closed)));
     }
 
     #[test]

@@ -1,6 +1,8 @@
+use std::fs::File;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -16,6 +18,7 @@ use tokio::time::sleep;
 const STARTUP_ATTEMPTS: u32 = 50;
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const GROUP_AND_OTHER_BITS: u32 = 0o077;
+const LOG_EXTENSION: &str = "log";
 
 /// How long the app waits at quit for the runner it started to stop its agent sessions and exit,
 /// before it kills the runner. The runner's own worst case for stopping a session is 10 seconds.
@@ -71,9 +74,9 @@ impl LocalRunner {
         self.has_exited()
     }
 
-    /// Whether the process has exited. A process whose state cannot be read counts as exited.
+    /// Whether the process has exited. A process whose state cannot be read counts as running.
     fn has_exited(&mut self) -> bool {
-        !matches!(self.process.try_wait(), Ok(None))
+        matches!(self.process.try_wait(), Ok(Some(_)))
     }
 }
 
@@ -132,10 +135,11 @@ impl StartedRunner {
         self.stop(grace);
     }
 
-    /// Stops the kept runner, if any. See [`LocalRunner::stop`].
+    /// Stops the kept runner, if any. See [`LocalRunner::stop`]. It holds the lock until the runner
+    /// has stopped, so a quit during a stop waits for it instead of finding an empty holder.
     fn stop(&self, grace: Duration) {
-        let runner = self.lock().runner.take();
-        if let Some(mut runner) = runner {
+        let mut slot = self.lock();
+        if let Some(mut runner) = slot.runner.take() {
             runner.stop(grace);
         }
     }
@@ -153,7 +157,7 @@ pub async fn ensure_running(socket: &Path, started: &StartedRunner) -> io::Resul
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Err(error),
         Err(_) => {}
     }
-    started.start(spawn)?;
+    started.start(|| spawn(socket))?;
     if let Err(error) = wait_until_listening(socket).await {
         stop_off_the_runtime(started).await;
         return Err(error);
@@ -213,10 +217,17 @@ pub fn socket_path() -> io::Result<PathBuf> {
     Ok(dir.join(hexe_shared::RUNNER_SOCKET_FILE))
 }
 
-fn spawn() -> io::Result<Child> {
+/// Starts the runner as the leader of a new process group. Its output goes to a log file next to
+/// `socket`, not to the terminal: a process outside the terminal's foreground group that writes
+/// to it can be stopped with SIGTTOU.
+fn spawn(socket: &Path) -> io::Result<Child> {
     let binary = runner_binary()?;
+    let log = File::create(socket.with_extension(LOG_EXTENSION))?;
     Command::new(&binary)
         .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
         .spawn()
         .map_err(|error| {
             io::Error::new(
@@ -289,7 +300,7 @@ mod tests {
         Command::new("sh")
             .args(["-c", script])
             .process_group(0)
-            .stdout(std::process::Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap()
     }
@@ -348,6 +359,38 @@ mod tests {
         started.release_if_exited();
 
         assert!(started.lock().runner.is_none());
+    }
+
+    #[test]
+    fn quit_during_a_stop_waits_for_it() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = StartedRunner::default();
+        runtime.block_on(async {
+            let mut process = spawn_group("trap '' TERM; echo ready; sleep 30");
+            first_line(&mut process).await;
+            started.start(|| Ok(process)).unwrap();
+        });
+        let stopping = started.clone();
+        let grace = Duration::from_millis(300);
+        let stop = std::thread::spawn(move || stopping.stop(grace));
+        wait_until_locked(&started);
+        let begin = Instant::now();
+
+        started.stop_for_quit(Duration::ZERO);
+
+        assert!(begin.elapsed() >= grace / 2);
+        stop.join().unwrap();
+    }
+
+    /// Waits until another thread holds the lock of `started`, for at most two seconds.
+    fn wait_until_locked(started: &StartedRunner) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while started.0.try_lock().is_ok() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
     }
 
     /// Whether the process `pid` is gone within two seconds.

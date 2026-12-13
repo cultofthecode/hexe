@@ -12,11 +12,15 @@ use gpui::{
 use hexe_shared::APP_NAME;
 use rustcn::prelude::*;
 
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::sync::oneshot;
 
 use crate::rpc::{Endpoint, Runtime};
 
 gpui::actions!(shell, [Quit]);
+
+/// The exit status when a second termination signal ends the process.
+const EXIT_ON_SECOND_SIGNAL: i32 = 1;
 
 /// The width of the module rail.
 const RAIL_WIDTH: Pixels = px(48.);
@@ -41,10 +45,9 @@ pub trait Module: Debug {
 }
 
 /// Opens the app window with `modules` on the rail and the status of `runner`. Closing the
-/// window, cmd-q / ctrl-q and SIGINT, SIGTERM or SIGHUP quit the app.
+/// window or cmd-q / ctrl-q quits the app.
 pub fn open_window(modules: Vec<Box<dyn Module>>, runner: Entity<Endpoint>, cx: &mut App) {
     bind_keys(cx);
-    quit_on_termination_signal(cx);
     cx.open_window(window_options(cx), |_, cx| {
         cx.new(|cx| Shell::new(modules, runner, cx))
     })
@@ -58,29 +61,61 @@ fn bind_keys(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
 }
 
-/// Quits the app when the process gets SIGINT, SIGTERM or SIGHUP, so the quit hooks run, for
-/// example when the user presses Ctrl-C in the terminal that runs the app.
-fn quit_on_termination_signal(cx: &mut App) {
-    let signalled = cx.global::<Runtime>().spawn(termination_signal());
+/// Quits the app on the first SIGINT, SIGTERM or SIGHUP, so the quit hooks run, for example when
+/// the user presses Ctrl-C in the terminal that runs the app. A second signal exits the process at
+/// once, in case the quit stalls. The handlers are installed before this returns, so call it
+/// before the runner starts.
+pub fn quit_on_termination_signal(cx: &mut App) {
+    let runtime = cx.global::<Runtime>();
+    let signals = match runtime.enter(TerminationSignals::install) {
+        Ok(signals) => signals,
+        Err(error) => return eprintln!("cannot handle termination signals: {error}"),
+    };
+    let (first_signal, signalled) = oneshot::channel();
+    runtime.spawn(exit_on_second_signal(signals, first_signal));
     cx.spawn(async move |cx| {
-        if let Ok(Ok(())) = signalled.await {
+        if signalled.await.is_ok() {
             cx.update(|cx| cx.quit()).ok();
         }
     })
     .detach();
 }
 
-/// Resolves when the process gets SIGINT, SIGTERM or SIGHUP. Runs on the [`Runtime`].
-async fn termination_signal() -> std::io::Result<()> {
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut hangup = signal(SignalKind::hangup())?;
-    tokio::select! {
-        _ = interrupt.recv() => {}
-        _ = terminate.recv() => {}
-        _ = hangup.recv() => {}
+/// Reports the first termination signal through `first_signal`, then exits the process on the
+/// next one. Runs on the [`Runtime`].
+async fn exit_on_second_signal(mut signals: TerminationSignals, first_signal: oneshot::Sender<()>) {
+    signals.next().await;
+    first_signal.send(()).ok();
+    signals.next().await;
+    std::process::exit(EXIT_ON_SECOND_SIGNAL);
+}
+
+/// The process's handlers for SIGINT, SIGTERM and SIGHUP.
+#[derive(Debug)]
+struct TerminationSignals {
+    interrupt: Signal,
+    terminate: Signal,
+    hangup: Signal,
+}
+
+impl TerminationSignals {
+    /// Installs the handlers. Must be called inside the [`Runtime`]'s context.
+    fn install() -> std::io::Result<Self> {
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+            hangup: signal(SignalKind::hangup())?,
+        })
     }
-    Ok(())
+
+    /// Resolves when the process gets one of the signals.
+    async fn next(&mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => {}
+            _ = self.terminate.recv() => {}
+            _ = self.hangup.recv() => {}
+        }
+    }
 }
 
 /// A window centered on the screen, titled with the app name.
