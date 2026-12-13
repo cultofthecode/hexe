@@ -16,7 +16,7 @@ use nix::errno::Errno;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -39,6 +39,14 @@ const DEFAULT_BACKGROUND_WAIT_CEILING: Duration = Duration::from_secs(600);
 /// The variable that overrides [`DEFAULT_BACKGROUND_WAIT_CEILING`], in milliseconds. `0` waits
 /// without a limit.
 const BACKGROUND_WAIT_CEILING_ENV: &str = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS";
+
+/// The longest stdout line the adapter accepts, as the SDK's default `max_buffer_size`. A
+/// longer line is dropped, so output without newlines cannot fill the runner's memory.
+const MAX_LINE_BYTES: usize = 1024 * 1024;
+
+/// How long a write to `claude`'s stdin may take. A `claude` that stops reading its stdin
+/// must not block the I/O task, which also handles stopping the session.
+const STDIN_WRITE_LIMIT: Duration = Duration::from_secs(5);
 
 /// The answer to every permission request until a client can answer them.
 const PERMISSION_DENIED_MESSAGE: &str = "Hexe cannot answer permission requests yet.";
@@ -156,11 +164,12 @@ fn signal_group(group: Pid, signal: Signal) {
 }
 
 /// The lines `claude` writes to stdout. A line that is not valid UTF-8 is decoded lossily, so
-/// one bad byte does not stop the reading.
+/// one bad byte does not stop the reading. A line longer than [`MAX_LINE_BYTES`] is dropped.
 #[derive(Debug)]
 struct StdoutLines {
     reader: Option<BufReader<ChildStdout>>,
     buffer: Vec<u8>,
+    dropping: bool,
 }
 
 impl StdoutLines {
@@ -169,6 +178,7 @@ impl StdoutLines {
         Self {
             reader: Some(BufReader::new(stdout)),
             buffer: Vec::new(),
+            dropping: false,
         }
     }
 
@@ -183,15 +193,44 @@ impl StdoutLines {
     /// Cancel-safe: bytes of a line read before a cancellation stay in the buffer, and the next
     /// call goes on with the same line.
     async fn next(&mut self) -> Option<String> {
-        let reader = self.reader.as_mut()?;
-        match reader.read_until(b'\n', &mut self.buffer).await {
-            Ok(0) if self.buffer.is_empty() => self.close(),
-            Ok(_) => Some(String::from_utf8_lossy(&std::mem::take(&mut self.buffer)).into_owned()),
-            Err(error) => {
-                log_io_error(error);
-                self.close()
+        loop {
+            let reader = self.reader.as_mut()?;
+            let room = (MAX_LINE_BYTES - self.buffer.len()) as u64;
+            match reader.take(room).read_until(b'\n', &mut self.buffer).await {
+                Ok(0) if self.buffer.is_empty() || self.dropping => return self.close(),
+                Ok(0) => return Some(self.take_line()),
+                Ok(_) if self.buffer.ends_with(b"\n") && self.dropping => self.end_dropping(),
+                Ok(_) if self.buffer.ends_with(b"\n") => return Some(self.take_line()),
+                Ok(_) if self.buffer.len() == MAX_LINE_BYTES => self.drop_long_line(),
+                Ok(_) => {}
+                Err(error) => {
+                    log_io_error(error);
+                    return self.close();
+                }
             }
         }
+    }
+
+    /// Takes the line read so far out of the buffer.
+    fn take_line(&mut self) -> String {
+        String::from_utf8_lossy(&std::mem::take(&mut self.buffer)).into_owned()
+    }
+
+    /// Drops the part of a too long line read so far and drops the rest up to its end.
+    fn drop_long_line(&mut self) {
+        if !self.dropping {
+            log(format_args!(
+                "claude wrote a line longer than {MAX_LINE_BYTES} bytes; it is dropped"
+            ));
+        }
+        self.dropping = true;
+        self.buffer.clear();
+    }
+
+    /// The end of a too long line was reached; the next line is read normally.
+    fn end_dropping(&mut self) {
+        self.dropping = false;
+        self.buffer.clear();
     }
 
     /// Stops reading and closes the pipe.
@@ -278,7 +317,8 @@ impl Connection {
     }
 
     /// Handles stdout lines, commands of the session and the end of a one-shot run until
-    /// `claude` exits, and reaps it. Returns its exit status.
+    /// `claude` exits, and reaps it. Returns its exit status. Commands and the exit come first,
+    /// so a flood of stdout cannot delay stopping the session.
     async fn serve_until_exit(
         &mut self,
         child: &mut Child,
@@ -290,14 +330,14 @@ impl Connection {
             let deadline = self.input_deadline;
             tokio::select! {
                 biased;
-                Some(line) = lines.next(), if lines.is_open() => self.handle_line(&line).await,
                 control = controls.recv(), if controls_open => match control {
                     Some(control) => self.apply(control),
                     None => controls_open = false,
                 },
+                status = child.wait() => return status,
                 () = sleep_until(deadline.unwrap_or_else(Instant::now)),
                     if deadline.is_some() && self.stdin.is_some() => self.end_input(),
-                status = child.wait() => return status,
+                Some(line) = lines.next(), if lines.is_open() => self.handle_line(&line).await,
             }
         }
     }
@@ -446,13 +486,25 @@ impl Connection {
         Ok(request_id)
     }
 
-    /// Writes one JSON message as a line to `claude`'s stdin.
+    /// Writes one JSON message as a line to `claude`'s stdin. A write that takes longer than
+    /// [`STDIN_WRITE_LIMIT`] closes stdin, because `claude` has stopped reading it.
     async fn write(&mut self, message: &Value) -> io::Result<()> {
         let stdin = self.stdin.as_mut().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotConnected, "stdin of claude is closed")
         })?;
-        stdin.write_all(format!("{message}\n").as_bytes()).await?;
-        stdin.flush().await
+        let line = format!("{message}\n");
+        let written = timeout(STDIN_WRITE_LIMIT, async {
+            stdin.write_all(line.as_bytes()).await?;
+            stdin.flush().await
+        })
+        .await;
+        written.unwrap_or_else(|_| {
+            self.end_input();
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "claude stopped reading its stdin",
+            ))
+        })
     }
 
     /// Closes stdin, which tells `claude` that no more input comes.
@@ -727,6 +779,41 @@ cat >/dev/null"#,
         session.stop().await;
 
         assert!(matches!(kind, SessionEventKind::Started { .. }));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn too_long_line_is_dropped_and_reading_goes_on() {
+        let folder = project_folder("long-line");
+        let cli = script(
+            &folder,
+            r#"head -c 1100000 /dev/zero | tr '\0' 'x'
+echo
+echo '{"type":"system","subtype":"init","session_id":"s","model":"m"}'
+cat >/dev/null"#,
+        );
+        let (sender, mut events) = mpsc::unbounded_channel();
+
+        let session = ClaudeSession::start_cli(&cli, &folder, "hi".to_string(), sender).unwrap();
+        let kind = next_kind(&mut events).await;
+        session.stop().await;
+
+        assert!(matches!(kind, SessionEventKind::Started { .. }));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn signal_reaches_claude_while_stdout_floods() {
+        let folder = project_folder("flood");
+        let cli = script(&folder, r#"while :; do echo '{"type":"other"}'; done"#);
+        let (sender, _events) = mpsc::unbounded_channel();
+        let mut session =
+            ClaudeSession::start_cli(&cli, &folder, "hi".to_string(), sender).unwrap();
+
+        session.control(Control::Signal(Signal::SIGKILL));
+        let ended = timeout(WAIT_LIMIT, &mut session.io_task).await;
+
+        assert!(ended.is_ok());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

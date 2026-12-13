@@ -14,11 +14,13 @@ use super::state::Sessions;
 use crate::agents::ClaudeSession;
 
 /// Checks the project folder, starts Claude Code in it with the first message and keeps the
-/// session until its agent exits.
+/// session until its agent exits. The start counts as in progress until it returns, so a runner
+/// that stops waits for it.
 pub(super) async fn start(
     sessions: &Sessions,
     params: SessionStartParams,
 ) -> Result<SessionStartResult, ErrorObject> {
+    let _permit = sessions.begin_start().ok_or_else(runner_stopping)?;
     let project = project_folder(&params.project_path).await?;
     let (events, received) = mpsc::unbounded_channel();
     let session = ClaudeSession::start(&project, params.prompt, events)
@@ -45,10 +47,15 @@ async fn keep(sessions: &Sessions, id: String, session: ClaudeSession) -> Result
         return Ok(());
     };
     session.stop().await;
-    Err(ErrorObject::new(
+    Err(runner_stopping())
+}
+
+/// The error for a start while the runner stops.
+fn runner_stopping() -> ErrorObject {
+    ErrorObject::new(
         AGENT_START_FAILED,
         "cannot start Claude Code: the runner is stopping",
-    ))
+    )
 }
 
 /// Drops the session's events as they arrive, because no client receives them yet, and forgets
