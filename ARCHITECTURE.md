@@ -23,7 +23,7 @@ The workspace has three crates, split by process. Infrastructure lives at the cr
 
 ```text
 hexe/
-├── Cargo.toml                    # Workspace; every dependency and its version is pinned here (GPUI too)
+├── Cargo.toml                    # Workspace; every dependency and its version is pinned here (GPUI and rustcn too)
 ├── ARCHITECTURE.md
 └── crates/
     ├── shared/                   # hexe-shared: the wire contract
@@ -259,6 +259,7 @@ These apply to every slice.
 
 - **Lints.** The workspace denies `unsafe_code` and warns on `missing_debug_implementations` and all of `clippy::all`. CI treats warnings as errors, so every public type needs `Debug`.
 - **Dependencies.** Declare every dependency and its version in the root `[workspace.dependencies]`. Crates use `<name>.workspace = true`.
+- **UI components.** Build the client's UI with [rustcn](https://github.com/cultoftheai/rustcn), our component library for GPUI. Use a rustcn component before you write your own. rustcn decides the GPUI version: pin GPUI at the version rustcn uses.
 - **Comments.** Put doc comments (`///`, `//!`) on items: Rust modules, types, constants and functions. Do not write comments inside function bodies. If a body needs explaining, split it into well-named functions.
 - **Functions.** Keep each function at one level of abstraction. Put the high-level steps in the entry point and the details in small private functions below it.
 - **Visibility.** A slice's `mod.rs` exports only what other code calls: the entry points (runner), or the view, actions and events (client). A module's `mod.rs` exports only its root. Everything else stays private.
