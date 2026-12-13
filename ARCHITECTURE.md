@@ -82,6 +82,8 @@ The client is one window. A narrow **module rail** switches between modules. Eac
 - **Local socket, never a network port.** The runner listens on a Unix socket, with permissions `0600`, in the user's runtime directory (`$XDG_RUNTIME_DIR`), or in `~/.hexe` when that is not set. Other users and web pages cannot reach it, and no token is needed. Hexe supports macOS and Linux; Windows is not supported for now.
 - **One JSON message per line.** Each JSON-RPC message is one line of JSON ended by `\n` (newline-delimited JSON). `serde_json` never writes a raw newline inside a message.
 - **JSON-RPC 2.0.** `rpc.rs` handles the suite-level `initialize` and routes every other method by its first segment to the feature, for example `sessions/start` to `features/sessions`.
+- **Notifications.** The runner pushes data to a client with JSON-RPC notifications (no `id`, no response). A notification is named like a method, `<feature>/<noun>`, and its params are one typed struct in `hexe_shared::protocol::<feature>` that names the object it belongs to, for example `sessionId`. The runner sends a notification only on the connection whose request caused it, and only after that request's response, so a client always knows the id before the first notification about it. Each connection writes its lines from one writer task, so responses and notifications never interleave inside a line.
+- **Session events.** The runner sends every event of a session as a `sessions/event` notification with `{"sessionId": "…", "event": {"type": "…", …, "raw": …}}` (`SessionEventParams`) to the connection that started the session, in order, from `started` to `exited`. If that client disconnects, the session runs on until it ends, and its events are dropped.
 
 ### Agents
 
@@ -180,7 +182,7 @@ Skip this step if the slice does not cross the wire.
    ```
 
 3. Use slice-specific JSON-RPC error codes from the range JSON-RPC reserves for implementations (`-32000` to `-32099`). Put a code in `protocol/mod.rs` only if more than one feature returns it.
-4. Runner-to-client pushes (streamed agent output) are JSON-RPC notifications. `jsonrpc.rs` has no notification type yet. Add it there, in infrastructure, the first time a slice needs one.
+4. Runner-to-client pushes (streamed agent output) are JSON-RPC notifications (`jsonrpc::Notification`). Add one constant per notification, named `<feature>/<noun>`, and a `<Name>Params` struct that carries the id of the object it belongs to. `sessions/event` with `SessionEventParams` is the example.
 5. Bump `PROTOCOL_VERSION` on every breaking change to the wire format.
 6. The shared crate contains types and constants only. No I/O, no business logic.
 
@@ -244,7 +246,7 @@ Skip this step if the slice does not cross the wire.
 
 5. **Communication between slices.** If other slices must react to this slice, emit a typed event (`impl EventEmitter<SessionsEvent> for SessionsView`, `cx.emit(...)`). Wire slices of the same module in the module's `mod.rs`.
 
-`crate::rpc` owns one `tokio` runtime on a thread of its own (`rpc::Runtime`, a GPUI global) and does all runner I/O there. Each endpoint is an `Entity<rpc::Endpoint>` with its status and its `rpc::Connection`. The methods of a connection, such as `call`, only use runtime-agnostic channels, so a view awaits them in `cx.spawn`, updates its state and calls `cx.notify()`. Slices never start their own runtime and never use `tokio` I/O on the GPUI executor.
+`crate::rpc` owns one `tokio` runtime on a thread of its own (`rpc::Runtime`, a GPUI global) and does all runner I/O there. Each endpoint is an `Entity<rpc::Endpoint>` with its status and its `rpc::Connection`. A slice receives notifications with `Connection::subscribe(method)`, called before the request that causes them, so none is missed. The connection closes on a line that is neither a response nor a notification. The methods of a connection, such as `call`, only use runtime-agnostic channels, so a view awaits them in `cx.spawn`, updates its state and calls `cx.notify()`. Slices never start their own runtime and never use `tokio` I/O on the GPUI executor.
 
 ### Step 5: Test the slice
 

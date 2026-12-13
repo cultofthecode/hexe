@@ -11,7 +11,9 @@ use std::time::Duration;
 use std::{fmt, io, thread};
 
 use gpui::{App, AppContext, Context, Entity, Global, SharedString};
-use hexe_shared::jsonrpc::{ErrorObject, METHOD_NOT_FOUND, Request, RequestId, Response};
+use hexe_shared::jsonrpc::{
+    ErrorObject, METHOD_NOT_FOUND, Notification, Request, RequestId, Response,
+};
 use hexe_shared::protocol::{
     INITIALIZE, InitializeParams, InitializeResult, PROTOCOL_VERSION, UNSUPPORTED_PROTOCOL_VERSION,
 };
@@ -350,7 +352,23 @@ fn runtime_stopped() -> io::Error {
 /// Its methods only use runtime-agnostic channels, so they can be awaited on any executor.
 #[derive(Debug, Clone)]
 pub struct Connection {
-    calls: mpsc::UnboundedSender<Call>,
+    commands: mpsc::UnboundedSender<Command>,
+}
+
+/// What a [`Connection`] asks its I/O task to do.
+#[derive(Debug)]
+enum Command {
+    /// Send a request and hand its response back.
+    Call(Call),
+    /// Hand the params of every notification with this method to the subscriber.
+    Subscribe(Subscriber),
+}
+
+/// One subscriber to the notifications with one method.
+#[derive(Debug)]
+struct Subscriber {
+    method: String,
+    params: mpsc::UnboundedSender<Value>,
 }
 
 /// A request on its way to the endpoint, with the channel for its response.
@@ -400,9 +418,9 @@ impl Connection {
         reader: impl AsyncRead + Unpin + Send + 'static,
         writer: impl AsyncWrite + Unpin + Send + 'static,
     ) -> Self {
-        let (calls, receiver) = mpsc::unbounded_channel();
+        let (commands, receiver) = mpsc::unbounded_channel();
         tokio::spawn(run(reader, writer, receiver));
-        Self { calls }
+        Self { commands }
     }
 
     /// Sends the request `method` with `params` and waits for its result.
@@ -423,7 +441,9 @@ impl Connection {
             params,
             reply,
         };
-        self.calls.send(call).map_err(|_| CallError::Closed)?;
+        self.commands
+            .send(Command::Call(call))
+            .map_err(|_| CallError::Closed)?;
         let response = response.await.map_err(|_| CallError::Closed)?;
         let result = response.into_result().map_err(CallError::Rpc)?;
         serde_json::from_value(result).map_err(CallError::Decode)
@@ -443,41 +463,85 @@ impl Connection {
         self.call(INITIALIZE, params).await
     }
 
+    /// The params of every notification `method` that the endpoint sends from now on, in order.
+    /// Subscribe before the call that causes the notifications, so none is missed. The channel
+    /// ends when the connection closes. Dropping it ends the subscription.
+    pub fn subscribe(&self, method: &str) -> mpsc::UnboundedReceiver<Value> {
+        let (params, receiver) = mpsc::unbounded_channel();
+        let subscriber = Subscriber {
+            method: method.to_owned(),
+            params,
+        };
+        self.commands.send(Command::Subscribe(subscriber)).ok();
+        receiver
+    }
+
     /// Resolves when the connection has closed.
     pub async fn closed(&self) {
-        self.calls.closed().await
+        self.commands.closed().await
     }
 }
 
-/// Sends each call as one line and hands each response line to its caller, until the endpoint
-/// closes the connection, sends a line that is not a response to a numeric request id, a write
-/// fails, or every [`Connection`] is dropped. Writing runs in its own task, so a full socket buffer never stops
-/// the reading of responses.
+/// Sends each call as one line, hands each response line to its caller and each notification to
+/// its subscribers, until the endpoint closes the connection, sends a line that is neither a
+/// notification nor a response to a numeric request id, a write fails, or every [`Connection`]
+/// is dropped. Writing runs in its own task, so a full socket buffer never stops the reading of
+/// responses.
 async fn run(
     reader: impl AsyncRead + Unpin,
     writer: impl AsyncWrite + Unpin + Send + 'static,
-    mut calls: mpsc::UnboundedReceiver<Call>,
+    mut commands: mpsc::UnboundedReceiver<Command>,
 ) {
     let (outgoing, to_write) = mpsc::unbounded_channel();
     let mut writing = tokio::spawn(write_lines(writer, to_write));
     let mut lines = BufReader::new(reader).lines();
     let mut pending = Pending::default();
+    let mut subscribers = Subscribers::default();
     loop {
         tokio::select! {
-            call = calls.recv() => {
-                let Some(call) = call else { break };
-                if outgoing.send(pending.register(call)).is_err() {
+            command = commands.recv() => {
+                let Some(command) = command else { break };
+                if !perform(command, &mut pending, &mut subscribers, &outgoing) {
                     break;
                 }
             }
             line = lines.next_line() => {
                 let Ok(Some(line)) = line else { break };
-                if !pending.resolve(&line) {
+                if !route(&line, &mut pending, &mut subscribers) {
                     break;
                 }
             }
             _ = &mut writing => break,
         }
+    }
+}
+
+/// Sends a call to the writer or adds a subscriber. Returns false when the writer has stopped.
+fn perform(
+    command: Command,
+    pending: &mut Pending,
+    subscribers: &mut Subscribers,
+    outgoing: &mpsc::UnboundedSender<String>,
+) -> bool {
+    match command {
+        Command::Call(call) => outgoing.send(pending.register(call)).is_ok(),
+        Command::Subscribe(subscriber) => {
+            subscribers.add(subscriber);
+            true
+        }
+    }
+}
+
+/// Hands a notification line to its subscribers and any other line to the call it answers.
+/// Returns false for a line that is neither a notification nor a response, as
+/// [`Pending::resolve`] does.
+fn route(line: &str, pending: &mut Pending, subscribers: &mut Subscribers) -> bool {
+    match serde_json::from_str::<Notification>(line) {
+        Ok(notification) => {
+            subscribers.deliver(notification);
+            true
+        }
+        Err(_) => pending.resolve(line),
     }
 }
 
@@ -490,6 +554,31 @@ async fn write_lines(
         if writer.write_all(line.as_bytes()).await.is_err() {
             break;
         }
+    }
+}
+
+/// The subscribers to notifications, by method.
+#[derive(Debug, Default)]
+struct Subscribers {
+    by_method: HashMap<String, Vec<mpsc::UnboundedSender<Value>>>,
+}
+
+impl Subscribers {
+    /// Adds `subscriber` to the subscribers of its method.
+    fn add(&mut self, subscriber: Subscriber) {
+        self.by_method
+            .entry(subscriber.method)
+            .or_default()
+            .push(subscriber.params);
+    }
+
+    /// Hands the params of `notification` to each subscriber of its method, and forgets the
+    /// subscribers that dropped their channel. A notification nobody subscribed to is dropped.
+    fn deliver(&mut self, notification: Notification) {
+        let Some(subscribers) = self.by_method.get_mut(&notification.method) else {
+            return;
+        };
+        subscribers.retain(|params| params.send(notification.params.clone()).is_ok());
     }
 }
 
@@ -693,6 +782,70 @@ mod tests {
             first.await.unwrap().unwrap(),
             second.await.unwrap().unwrap(),
         )
+    }
+
+    impl FakeEndpoint {
+        async fn notify(&mut self, method: &str, params: Value) {
+            let notification = Notification::new(method, params);
+            let line = serde_json::to_string(&notification).unwrap() + "\n";
+            self.writer.write_all(line.as_bytes()).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn notifications_reach_their_subscribers_in_order() {
+        let (connection, mut endpoint) = connect();
+        let mut events = connection.subscribe("sessions/event");
+        let mut others = connection.subscribe("other/event");
+
+        endpoint.notify("sessions/event", json!(1)).await;
+        endpoint.notify("unknown/event", json!(0)).await;
+        endpoint.notify("sessions/event", json!(2)).await;
+        drop(endpoint);
+
+        assert_eq!(events.recv().await, Some(json!(1)));
+        assert_eq!(events.recv().await, Some(json!(2)));
+        assert_eq!(events.recv().await, None);
+        assert_eq!(others.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn a_notification_before_its_response_is_not_lost() {
+        let (connection, mut endpoint) = connect();
+        let mut events = connection.subscribe("sessions/event");
+
+        let call = tokio::spawn(async move { connection.call::<String>("start", ()).await });
+        let request = endpoint.next_request().await;
+        endpoint.notify("sessions/event", json!("early")).await;
+        endpoint.respond(&request, Ok(json!("started"))).await;
+
+        assert_eq!(call.await.unwrap().unwrap(), "started");
+        assert_eq!(events.recv().await, Some(json!("early")));
+    }
+
+    #[tokio::test]
+    async fn a_notification_nobody_subscribed_to_keeps_the_connection_open() {
+        let (connection, mut endpoint) = connect();
+
+        let call = tokio::spawn(async move { connection.call::<String>("echo", "hi").await });
+        let request = endpoint.next_request().await;
+        endpoint.notify("sessions/event", json!(1)).await;
+        endpoint.respond(&request, Ok(request.params.clone())).await;
+
+        assert_eq!(call.await.unwrap().unwrap(), "hi");
+    }
+
+    #[tokio::test]
+    async fn a_request_from_the_endpoint_fails_the_waiting_calls() {
+        let (connection, mut endpoint) = connect();
+
+        let call = tokio::spawn(async move { connection.call::<Value>("echo", ()).await });
+        endpoint.next_request().await;
+        let request = Request::new(RequestId::Number(7), "ask", Value::Null);
+        let line = serde_json::to_string(&request).unwrap() + "\n";
+        endpoint.writer.write_all(line.as_bytes()).await.unwrap();
+
+        assert!(matches!(call.await.unwrap(), Err(CallError::Closed)));
     }
 
     #[tokio::test]

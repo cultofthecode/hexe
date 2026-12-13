@@ -4,8 +4,11 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use hexe_shared::jsonrpc::{INVALID_PARAMS, Response};
-use hexe_shared::protocol::sessions::{PROJECT_FOLDER_NOT_FOUND, SessionStartResult};
+use hexe_shared::jsonrpc::{INVALID_PARAMS, Notification, Response};
+use hexe_shared::protocol::sessions::{
+    PROJECT_FOLDER_NOT_FOUND, SESSION_EVENT, SessionEventKind, SessionEventParams,
+    SessionStartResult,
+};
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -106,6 +109,74 @@ async fn exchange(path: &Path, request: &Value) -> Response {
     serde_json::from_str(&reply).unwrap()
 }
 
+/// Starts a session on the runner at `path` and reads what the runner sends on that connection:
+/// the response, then the session's events until `exited`.
+async fn start_session_and_read_events(
+    path: &Path,
+    project: &Path,
+) -> (Response, Vec<SessionEventParams>) {
+    let mut connection = BufReader::new(UnixStream::connect(path).await.unwrap());
+    let line = format!("{}\n", session_start_request(project));
+    connection
+        .get_mut()
+        .write_all(line.as_bytes())
+        .await
+        .unwrap();
+    let response = serde_json::from_str(&next_line(&mut connection).await).unwrap();
+    let mut events = Vec::new();
+    while !matches!(events.last(), Some(SessionEventParams { event, .. }) if matches!(event.kind, SessionEventKind::Exited { .. }))
+    {
+        events.push(session_event(&next_line(&mut connection).await));
+    }
+    (response, events)
+}
+
+async fn next_line(connection: &mut BufReader<UnixStream>) -> String {
+    let mut line = String::new();
+    timeout(WAIT_LIMIT, connection.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    line
+}
+
+/// The params of a line that must be a `sessions/event` notification.
+fn session_event(line: &str) -> SessionEventParams {
+    let notification: Notification = serde_json::from_str(line).unwrap();
+    assert_eq!(notification.method, SESSION_EVENT);
+    serde_json::from_value(notification.params).unwrap()
+}
+
+/// The events of one run of the fake agent, in order. The first one is the answer to
+/// `initialize`.
+fn expected_fake_session() -> Vec<SessionEventKind> {
+    vec![
+        SessionEventKind::Other,
+        SessionEventKind::Started {
+            agent_session_id: "fake-session".to_owned(),
+            model: "fake-model".to_owned(),
+        },
+        SessionEventKind::PermissionRequest {
+            request_id: "perm-1".to_owned(),
+            tool_name: "Bash".to_owned(),
+            input: json!({"command": "ls"}),
+        },
+        SessionEventKind::Message {
+            text: "hello".to_owned(),
+            parent_tool_use_id: None,
+        },
+        SessionEventKind::Usage {
+            input_tokens: 1,
+            output_tokens: 2,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            session_cost_usd: Some(0.01),
+        },
+        SessionEventKind::Done { is_error: false },
+        SessionEventKind::Exited { exit_code: Some(0) },
+    ]
+}
+
 fn session_start_request(project_path: &Path) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -155,6 +226,27 @@ async fn session_start_starts_agent_in_project_folder_with_first_message() {
         serde_json::from_str(&std::fs::read_to_string(project.join("prompt.json")).unwrap())
             .unwrap();
     assert_eq!(prompt["message"]["content"], "Say hello");
+    runner.stop().await;
+    std::fs::remove_dir_all(&runner.base).unwrap();
+}
+
+#[tokio::test]
+async fn session_events_reach_the_client_after_the_response_until_the_agent_exits() {
+    let mut runner = start_runner_process().await;
+    let project = runner.base.join("project");
+    std::fs::create_dir(&project).unwrap();
+
+    let (response, events) = start_session_and_read_events(&runner.socket, &project).await;
+
+    let result: SessionStartResult =
+        serde_json::from_value(response.into_result().unwrap()).unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|params| params.session_id == result.session_id)
+    );
+    let kinds: Vec<_> = events.into_iter().map(|params| params.event.kind).collect();
+    assert_eq!(kinds, expected_fake_session());
     runner.stop().await;
     std::fs::remove_dir_all(&runner.base).unwrap();
 }

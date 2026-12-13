@@ -11,10 +11,13 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
+use tokio::net::unix::OwnedWriteHalf;
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::time::sleep;
 
 use features::lifetime::{Connected, Lifetime};
 use features::sessions::Sessions;
+use rpc::Notifier;
 pub use socket::{Listener, bind, default_path};
 
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -62,14 +65,53 @@ async fn wait_after_accept_error(error: &std::io::Error) {
     sleep(ACCEPT_RETRY_DELAY).await;
 }
 
-/// Answers each request line until the client disconnects. `connected` counts the client until
-/// then.
+/// Answers each request line until the client disconnects or a write fails. Writing runs in its
+/// own task, so responses and notifications share one ordered stream of lines. `connected`
+/// counts the client until then.
 async fn handle_connection(connection: UnixStream, sessions: Sessions, connected: Connected) {
-    let (reader, mut writer) = connection.into_split();
+    let (reader, writer) = connection.into_split();
+    let (outgoing, to_write) = mpsc::unbounded_channel();
+    tokio::spawn(write_lines(writer, to_write));
     let mut lines = BufReader::new(reader).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        let reply = rpc::handle_text(&line, &sessions, connected.lifetime()).await + "\n";
-        if writer.write_all(reply.as_bytes()).await.is_err() {
+        if !answer(&line, &sessions, connected.lifetime(), &outgoing).await {
+            break;
+        }
+    }
+}
+
+/// Answers one request line. The notifications the request causes, such as the events of a
+/// session it starts, are written only after its response. Returns false when the connection
+/// can no longer be written to.
+async fn answer(
+    line: &str,
+    sessions: &Sessions,
+    lifetime: &Lifetime,
+    outgoing: &UnboundedSender<String>,
+) -> bool {
+    let (notifier, notifications) = Notifier::new();
+    let reply = rpc::handle_text(line, sessions, lifetime, notifier).await + "\n";
+    if outgoing.send(reply).is_err() {
+        return false;
+    }
+    tokio::spawn(pass_on(notifications, outgoing.clone()));
+    true
+}
+
+/// Passes each line on to the connection's writer until no more lines come or the writer has
+/// stopped.
+async fn pass_on(mut lines: UnboundedReceiver<String>, outgoing: UnboundedSender<String>) {
+    while let Some(line) = lines.recv().await {
+        if outgoing.send(line).is_err() {
+            break;
+        }
+    }
+}
+
+/// Writes each line to the client until a write fails or no more lines come.
+async fn write_lines(mut writer: OwnedWriteHalf, mut lines: UnboundedReceiver<String>) {
+    while let Some(line) = lines.recv().await {
+        if writer.write_all(line.as_bytes()).await.is_err() {
             break;
         }
     }

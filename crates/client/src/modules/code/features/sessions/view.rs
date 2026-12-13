@@ -1,18 +1,23 @@
-//! The new-session form in the main pane and the session list in the sidebar.
+//! The main pane, with the new-session form or the output of the selected session, and the
+//! session list in the sidebar.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    Action, App, ClickEvent, Context, Entity, FocusHandle, FontWeight, IntoElement,
-    PathPromptOptions, Pixels, Render, SharedString, Window, div, prelude::*, px,
+    Action, AnyElement, App, AsyncApp, ClickEvent, Context, Entity, FocusHandle, FontWeight,
+    IntoElement, PathPromptOptions, Pixels, Render, SharedString, Window, div, prelude::*, px,
 };
 use hexe_shared::RUNNER_NAME;
 use hexe_shared::protocol::sessions::SessionStartParams;
 use rustcn::prelude::*;
 
-use super::actions::{ChooseProjectFolder, StartSession};
-use super::handler;
-use super::state::{SLOW_START_AFTER, SessionSummary, SessionsState, StartId};
+use super::actions::{ChooseProjectFolder, ShowNewSessionForm, ShowSession, StartSession};
+use super::handler::{self, SessionEvents, StartError, StartedSession};
+use super::state::{
+    OutputEntry, OutputKind, SLOW_START_AFTER, SessionStatus, SessionSummary, SessionsState,
+    StartId,
+};
 use crate::rpc::Endpoint;
 
 /// The widest the new-session form gets.
@@ -69,7 +74,7 @@ impl NewSessionView {
     }
 
     /// Asks the runner to start the session with `params` and shows the outcome when it
-    /// answers, however long that takes.
+    /// answers, however long that takes. Then shows the session's events as they arrive.
     fn start_in_background(
         &self,
         start: StartId,
@@ -79,13 +84,10 @@ impl NewSessionView {
         let connection = self.runner.read(cx).connection().cloned();
         let state = self.state.clone();
         cx.spawn(async move |_, cx| {
-            let result = handler::start_session(connection, &params).await;
-            state
-                .update(cx, |state, cx| {
-                    state.apply_start_result(start, params, result);
-                    cx.notify();
-                })
-                .ok();
+            let started = handler::start_session(connection, &params).await;
+            if let Some(events) = apply_start(&state, start, params, started, cx) {
+                show_events(&state, events, cx).await;
+            }
         })
         .detach();
     }
@@ -206,6 +208,48 @@ impl NewSessionView {
     }
 }
 
+/// Ends `start` on `state` with the runner's answer, and hands back the events of the session it
+/// started.
+fn apply_start(
+    state: &Entity<SessionsState>,
+    start: StartId,
+    params: SessionStartParams,
+    started: Result<StartedSession, StartError>,
+    cx: &mut AsyncApp,
+) -> Option<SessionEvents> {
+    let (result, events) = match started {
+        Ok(started) => (Ok(started.result), Some(started.events)),
+        Err(error) => (Err(error), None),
+    };
+    state
+        .update(cx, |state, cx| {
+            state.apply_start_result(start, params, result);
+            cx.notify();
+        })
+        .ok()?;
+    events
+}
+
+/// Adds each event of the session to `state` as it arrives, until its agent exits or the
+/// connection closes.
+async fn show_events(state: &Entity<SessionsState>, mut events: SessionEvents, cx: &mut AsyncApp) {
+    while let Some(event) = events.next().await {
+        let applied = state.update(cx, |state, cx| {
+            state.apply_event(events.session_id(), event.kind);
+            cx.notify();
+        });
+        if applied.is_err() {
+            return;
+        }
+    }
+    state
+        .update(cx, |state, cx| {
+            state.end_events(events.session_id());
+            cx.notify();
+        })
+        .ok();
+}
+
 /// Puts the folder chosen in the dialog into `input`, or shows on `state` why it cannot. A
 /// cancelled dialog changes nothing.
 fn apply_chosen_folder(
@@ -308,42 +352,96 @@ impl Render for NewSessionView {
     }
 }
 
-/// The list of started sessions in the sidebar.
+/// The list of started sessions in the sidebar. Clicking a session shows its output in the main
+/// pane.
 #[derive(Debug)]
 pub struct SessionListView {
     state: Entity<SessionsState>,
+    focus_handle: FocusHandle,
 }
 
 impl SessionListView {
     /// The list of the sessions in `state`, redrawn when it changes.
     pub fn new(state: Entity<SessionsState>, cx: &mut Context<Self>) -> Self {
         cx.observe(&state, |_, _, cx| cx.notify()).detach();
-        Self { state }
+        Self {
+            state,
+            focus_handle: cx.focus_handle(),
+        }
+    }
+
+    /// Shows the output of the session in the main pane.
+    fn show_session(&mut self, action: &ShowSession, _: &mut Window, cx: &mut Context<Self>) {
+        let id = action.session_id.clone();
+        self.state.update(cx, |state, cx| {
+            state.select(Some(id));
+            cx.notify();
+        });
+    }
+
+    /// Shows the new-session form in the main pane.
+    fn show_new_session_form(
+        &mut self,
+        _: &ShowNewSessionForm,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.update(cx, |state, cx| {
+            state.select(None);
+            cx.notify();
+        });
+    }
+
+    /// A click handler that dispatches `action` to this view.
+    fn dispatch<A: Action>(
+        &self,
+        action: A,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + use<A> {
+        let focus_handle = self.focus_handle.clone();
+        move |_, window, cx| focus_handle.dispatch_action(&action, window, cx)
+    }
+
+    /// The sidebar item of a session: the project name, with the first message below it. It is
+    /// marked while the main pane shows the session.
+    fn session_item(&self, session: &SessionSummary, is_selected: bool, cx: &App) -> AnyElement {
+        let show = ShowSession {
+            session_id: session.id.clone(),
+        };
+        session_item(session, cx)
+            .is_active(is_selected)
+            .on_click(self.dispatch(show))
+            .into_any_element()
+    }
+
+    /// The button that shows the new-session form.
+    fn new_session_button(&self) -> impl IntoElement {
+        SidebarGroupAction::new()
+            .id("show-new-session-form")
+            .on_click(self.dispatch(ShowNewSessionForm))
+            .child(Icon::new(IconName::Plus))
     }
 }
 
-/// The sidebar item of a session: the project name, with the first message below it.
-fn session_item(session: &SessionSummary, cx: &App) -> impl IntoElement {
-    SidebarMenuItem::new().child(
-        SidebarMenuButton::new()
-            .id(SharedString::from(format!("session-{}", session.id)))
-            .size(SidebarMenuButtonSize::Large)
-            .child(Icon::new(IconName::SquareTerminal))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .child(div().truncate().child(session.project_name().to_owned()))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(cx.theme().text_xs)
-                            .text_color(cx.theme().muted_foreground)
-                            .child(first_line(&session.prompt)),
-                    ),
-            ),
-    )
+/// The sidebar button of a session: the project name, with the first message below it.
+fn session_item(session: &SessionSummary, cx: &App) -> SidebarMenuButton {
+    SidebarMenuButton::new()
+        .id(SharedString::from(format!("session-{}", session.id)))
+        .size(SidebarMenuButtonSize::Large)
+        .child(Icon::new(IconName::SquareTerminal))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .child(div().truncate().child(session.project_name().to_owned()))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(cx.theme().text_xs)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(first_line(&session.prompt)),
+                ),
+        )
 }
 
 /// The first line of `text` that is not blank, trimmed.
@@ -357,10 +455,14 @@ fn first_line(text: &str) -> String {
 
 impl Render for SessionListView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sessions = &self.state.read(cx).sessions;
+        let state = self.state.read(cx);
+        let sessions = &state.sessions;
         let items: Vec<_> = sessions
             .iter()
-            .map(|session| session_item(session, cx))
+            .map(|session| {
+                let is_selected = state.selected.as_ref() == Some(&session.id);
+                SidebarMenuItem::new().child(self.session_item(session, is_selected, cx))
+            })
             .collect();
         let empty = sessions.is_empty().then(|| {
             div()
@@ -369,12 +471,211 @@ impl Render for SessionListView {
                 .text_color(cx.theme().muted_foreground)
                 .child("No sessions yet")
         });
-        SidebarContent::new().child(
-            SidebarGroup::new()
-                .child(SidebarGroupLabel::new().child("Sessions"))
-                .child(SidebarMenu::new().children(items))
-                .children(empty),
+        div()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::show_session))
+            .on_action(cx.listener(Self::show_new_session_form))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                SidebarContent::new().child(
+                    SidebarGroup::new()
+                        .action(self.new_session_button())
+                        .child(SidebarGroupLabel::new().child("Sessions"))
+                        .child(SidebarMenu::new().children(items))
+                        .children(empty),
+                ),
+            )
+    }
+}
+
+/// The main pane of Hexe Code: the output of the selected session, or the new-session form when
+/// no session is selected.
+#[derive(Debug)]
+pub struct SessionsPaneView {
+    state: Entity<SessionsState>,
+    form: Entity<NewSessionView>,
+    output: Entity<SessionOutputView>,
+}
+
+impl SessionsPaneView {
+    /// The pane that switches between `form` and `output` when the selection in `state` changes.
+    pub fn new(
+        state: Entity<SessionsState>,
+        form: Entity<NewSessionView>,
+        output: Entity<SessionOutputView>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        Self {
+            state,
+            form,
+            output,
+        }
+    }
+}
+
+impl Render for SessionsPaneView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.state.read(cx).selected_session().is_some() {
+            self.output.clone().into_any_element()
+        } else {
+            self.form.clone().into_any_element()
+        }
+    }
+}
+
+/// The live output of the selected session, and how it ended.
+#[derive(Debug)]
+pub struct SessionOutputView {
+    state: Entity<SessionsState>,
+    scrollers: HashMap<String, Entity<MessageScrollerState>>,
+}
+
+impl SessionOutputView {
+    /// The output of the session selected in `state`, redrawn when it changes.
+    pub fn new(state: Entity<SessionsState>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        Self {
+            state,
+            scrollers: HashMap::new(),
+        }
+    }
+
+    /// The scroll state of the output of the session `id`, created on first use. It follows new
+    /// output while the reader is at the bottom.
+    fn scroller(&mut self, id: &str, cx: &mut Context<Self>) -> Entity<MessageScrollerState> {
+        self.scrollers
+            .entry(id.to_owned())
+            .or_insert_with(|| cx.new(|_| MessageScrollerState::new().auto_scroll(true)))
+            .clone()
+    }
+}
+
+impl Render for SessionOutputView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(id) = self.state.read(cx).selected.clone() else {
+            return div().into_any_element();
+        };
+        let scroller = self.scroller(&id, cx);
+        let Some(session) = self.state.read(cx).selected_session() else {
+            return div().into_any_element();
+        };
+        let rows: Vec<_> = session
+            .output
+            .iter()
+            .map(|entry| MessageScrollerItem::new().child(output_row(entry, cx)))
+            .chain(end_alert(session.status).map(|alert| MessageScrollerItem::new().child(alert)))
+            .collect();
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(session_header(session, cx))
+            .child(
+                div().flex_1().min_h_0().child(
+                    MessageScroller::new()
+                        .state(&scroller)
+                        .child(MessageScrollerContent::new().p_6().gap_3().children(rows))
+                        .child(MessageScrollerButton::new()),
+                ),
+            )
+            .into_any_element()
+    }
+}
+
+/// The header of a session's output: the project name and the first message, and whether the
+/// session still runs.
+fn session_header(session: &SessionSummary, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_3()
+        .px_6()
+        .py_3()
+        .border_b_1()
+        .border_color(theme.border)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(session.project_name().to_owned()),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(theme.text_xs)
+                        .text_color(theme.muted_foreground)
+                        .child(first_line(&session.prompt)),
+                ),
         )
+        .child(status_badge(session.status))
+}
+
+/// The badge that says whether the session still runs.
+fn status_badge(status: SessionStatus) -> Badge {
+    match status {
+        SessionStatus::Running => Badge::new()
+            .variant(BadgeVariant::Secondary)
+            .spinner_start(Spinner::new())
+            .child("Running"),
+        _ => Badge::new().variant(BadgeVariant::Outline).child("Ended"),
+    }
+}
+
+/// One entry of a session's output. Subagent entries are indented below the main agent's.
+fn output_row(entry: &OutputEntry, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let row = div().text_size(theme.text_sm).child(entry.text.clone());
+    let row = match entry.kind {
+        OutputKind::Message => row,
+        OutputKind::ToolCall => row
+            .font_family(theme.font_mono.clone())
+            .text_color(theme.muted_foreground),
+        OutputKind::Notice => row.text_color(theme.muted_foreground),
+        OutputKind::Error => row.text_color(theme.destructive),
+    };
+    if entry.from_subagent {
+        row.ml_4().pl_3().border_l_2().border_color(theme.border)
+    } else {
+        row
+    }
+}
+
+/// The alert at the end of the output that says how the session ended, or `None` while it runs.
+fn end_alert(status: SessionStatus) -> Option<Alert> {
+    let text = end_text(status)?;
+    let alert = Alert::new().title(text);
+    Some(match status {
+        SessionStatus::Exited(Some(0)) => alert.icon(Icon::new(IconName::CircleCheck)),
+        _ => alert
+            .variant(AlertVariant::Destructive)
+            .icon(Icon::new(IconName::CircleX)),
+    })
+}
+
+/// How the session ended, in words, or `None` while it runs.
+fn end_text(status: SessionStatus) -> Option<String> {
+    match status {
+        SessionStatus::Running => None,
+        SessionStatus::Exited(Some(0)) => Some("The session ended.".to_owned()),
+        SessionStatus::Exited(Some(code)) => {
+            Some(format!("The session ended with exit code {code}."))
+        }
+        SessionStatus::Exited(None) => Some("The session was stopped by a signal.".to_owned()),
+        SessionStatus::Disconnected => Some(format!(
+            "The connection to {RUNNER_NAME} closed, so Hexe cannot show the rest of this session."
+        )),
     }
 }
 
@@ -396,6 +697,19 @@ mod tests {
         let folder = Path::new(std::ffi::OsStr::from_bytes(b"/projects/caf\xe9"));
 
         assert!(folder_text(folder).is_err());
+    }
+
+    #[test]
+    fn end_text_names_a_failed_exit_code() {
+        assert_eq!(
+            end_text(SessionStatus::Exited(Some(2))).unwrap(),
+            "The session ended with exit code 2."
+        );
+    }
+
+    #[test]
+    fn end_text_is_none_while_the_session_runs() {
+        assert_eq!(end_text(SessionStatus::Running), None);
     }
 
     #[test]

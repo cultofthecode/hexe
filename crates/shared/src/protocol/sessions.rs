@@ -6,6 +6,11 @@ use serde_json::Value;
 /// Starts an agent session in a project folder with a first message.
 pub const SESSION_START: &str = "sessions/start";
 
+/// The notification that carries one [`SessionEvent`] of a session, with
+/// [`SessionEventParams`]. The runner sends it to the connection that started the session, only
+/// after the response to [`SESSION_START`], in the order the events happen.
+pub const SESSION_EVENT: &str = "sessions/event";
+
 /// Error code sent when the project folder does not exist or is not a folder.
 pub const PROJECT_FOLDER_NOT_FOUND: i64 = -32001;
 
@@ -30,6 +35,16 @@ pub struct SessionStartResult {
     /// The id the runner gave the session. It is not the agent's own session id, which
     /// [`SessionEventKind::Started`] carries.
     pub session_id: String,
+}
+
+/// Parameters of the [`SESSION_EVENT`] notification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEventParams {
+    /// The id the runner gave the session in [`SessionStartResult`].
+    pub session_id: String,
+    /// What happened.
+    pub event: SessionEvent,
 }
 
 /// One event of a running session. Every agent adapter emits the same events.
@@ -127,6 +142,27 @@ mod tests {
                 "text": "hi",
                 "parentToolUseId": "toolu_1",
                 "raw": {"type": "assistant"}
+            })
+        );
+    }
+
+    #[test]
+    fn session_event_params_nest_the_event() {
+        let params = SessionEventParams {
+            session_id: "s1".to_string(),
+            event: SessionEvent {
+                kind: SessionEventKind::Exited { exit_code: Some(0) },
+                raw: Value::Null,
+            },
+        };
+
+        let value = serde_json::to_value(&params).unwrap();
+
+        assert_eq!(
+            value,
+            json!({
+                "sessionId": "s1",
+                "event": {"type": "exited", "exitCode": 0, "raw": null}
             })
         );
     }

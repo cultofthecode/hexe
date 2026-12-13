@@ -5,20 +5,23 @@ use std::path::PathBuf;
 
 use hexe_shared::jsonrpc::{ErrorObject, INVALID_PARAMS};
 use hexe_shared::protocol::sessions::{
-    AGENT_START_FAILED, PROJECT_FOLDER_NOT_FOUND, SessionEvent, SessionStartParams,
-    SessionStartResult,
+    AGENT_START_FAILED, PROJECT_FOLDER_NOT_FOUND, SESSION_EVENT, SessionEvent, SessionEventParams,
+    SessionStartParams, SessionStartResult,
 };
+use serde_json::Value;
 use tokio::sync::mpsc;
 
 use super::state::Sessions;
 use crate::agents::ClaudeSession;
+use crate::rpc::Notifier;
 
 /// Checks the project folder, starts Claude Code in it with the first message and keeps the
-/// session until its agent exits. The start counts as in progress until it returns, so a runner
-/// that stops waits for it.
+/// session until its agent exits. The session's events go to `client`. The start counts as in
+/// progress until it returns, so a runner that stops waits for it.
 pub(super) async fn start(
     sessions: &Sessions,
     params: SessionStartParams,
+    client: Notifier,
 ) -> Result<SessionStartResult, ErrorObject> {
     let _permit = sessions.begin_start().ok_or_else(runner_stopping)?;
     let project = project_folder(&params.project_path).await?;
@@ -33,10 +36,11 @@ pub(super) async fn start(
         })?;
     let session_id = new_session_id();
     keep(sessions, session_id.clone(), session).await?;
-    tokio::spawn(forget_when_exited(
+    tokio::spawn(forward_until_exited(
         sessions.clone(),
         session_id.clone(),
         received,
+        client,
     ));
     Ok(SessionStartResult { session_id })
 }
@@ -58,15 +62,28 @@ fn runner_stopping() -> ErrorObject {
     )
 }
 
-/// Drops the session's events as they arrive, because no client receives them yet, and forgets
-/// the session when its agent has exited and the events end.
-async fn forget_when_exited(
+/// Sends each event of the session to `client` as it arrives, and forgets the session when its
+/// agent has exited and the events end. The session runs on when the client has gone, and its
+/// events are dropped.
+async fn forward_until_exited(
     sessions: Sessions,
     id: String,
     mut events: mpsc::UnboundedReceiver<SessionEvent>,
+    client: Notifier,
 ) {
-    while events.recv().await.is_some() {}
+    while let Some(event) = events.recv().await {
+        client.notify(SESSION_EVENT, event_params(&id, event));
+    }
     sessions.remove(&id);
+}
+
+/// The params of the [`SESSION_EVENT`] notification that carries `event` of the session `id`.
+fn event_params(id: &str, event: SessionEvent) -> Value {
+    let params = SessionEventParams {
+        session_id: id.to_owned(),
+        event,
+    };
+    serde_json::to_value(params).expect("invariant: SessionEventParams always serialize")
 }
 
 /// The project folder at `path`. It must be absolute and must be an existing folder.

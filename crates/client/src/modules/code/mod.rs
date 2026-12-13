@@ -1,5 +1,5 @@
 //! Hexe Code: work with coding agents on a project. Its sidebar lists the sessions, and its main
-//! pane starts a new one.
+//! pane starts a new one or shows the output of the selected one.
 
 mod features;
 
@@ -8,22 +8,22 @@ use rustcn::prelude::*;
 
 use crate::rpc::Endpoint;
 use crate::shell::Module;
-use features::sessions::{self, NewSessionView, SessionListView};
+use features::sessions::{self, SessionListView, SessionsPaneView};
 
 /// The root of Hexe Code.
 #[derive(Debug)]
 pub struct CodeModule {
     session_list: Entity<SessionListView>,
-    new_session: Entity<NewSessionView>,
+    sessions_pane: Entity<SessionsPaneView>,
 }
 
 impl CodeModule {
     /// Hexe Code with its features, which reach the runner through `runner`.
     pub fn new(runner: Entity<Endpoint>, cx: &mut App) -> Self {
-        let (session_list, new_session) = sessions::views(runner, cx);
+        let (session_list, sessions_pane) = sessions::views(runner, cx);
         Self {
             session_list,
-            new_session,
+            sessions_pane,
         }
     }
 }
@@ -42,6 +42,6 @@ impl Module for CodeModule {
     }
 
     fn main_pane(&self, _: &mut Window, _: &mut App) -> AnyElement {
-        self.new_session.clone().into_any_element()
+        self.sessions_pane.clone().into_any_element()
     }
 }

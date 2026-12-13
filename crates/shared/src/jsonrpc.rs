@@ -48,6 +48,27 @@ impl Request {
     }
 }
 
+/// A message that expects no response, such as the events of a session that the runner pushes to
+/// the client. It has no `id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Notification {
+    pub jsonrpc: Version,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+impl Notification {
+    pub fn new(method: impl Into<String>, params: Value) -> Self {
+        Self {
+            jsonrpc: Version::V2,
+            method: method.into(),
+            params,
+        }
+    }
+}
+
 /// The answer to a request: either a result or an error.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Response {
@@ -136,6 +157,25 @@ mod tests {
             value,
             json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "bad json"}})
         );
+    }
+
+    #[test]
+    fn notification_has_no_id() {
+        let notification = Notification::new("sessions/event", json!({"sessionId": "s1"}));
+
+        let value = serde_json::to_value(&notification).unwrap();
+
+        assert_eq!(
+            value,
+            json!({"jsonrpc": "2.0", "method": "sessions/event", "params": {"sessionId": "s1"}})
+        );
+    }
+
+    #[test]
+    fn request_is_not_a_notification() {
+        let text = r#"{"jsonrpc": "2.0", "id": 1, "method": "initialize"}"#;
+
+        assert!(serde_json::from_str::<Notification>(text).is_err());
     }
 
     #[test]
