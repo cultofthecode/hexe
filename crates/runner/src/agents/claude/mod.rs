@@ -6,11 +6,9 @@ mod events;
 
 use std::fmt::Display;
 use std::hash::{BuildHasher, RandomState};
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitStatus;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use hexe_shared::protocol::sessions::SessionEvent;
@@ -20,9 +18,9 @@ use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep_until, timeout};
 
 use events::{EventMapper, str_at};
 
@@ -34,16 +32,36 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// the end of stdout.
 const STDOUT_DRAIN_LIMIT: Duration = Duration::from_secs(1);
 
+/// How long a one-shot run waits for `claude` to report `idle` after a result before it ends
+/// the input anyway, unless the user sets [`BACKGROUND_WAIT_CEILING_ENV`], as in the SDK.
+const DEFAULT_BACKGROUND_WAIT_CEILING: Duration = Duration::from_secs(600);
+
+/// The variable that overrides [`DEFAULT_BACKGROUND_WAIT_CEILING`], in milliseconds. `0` waits
+/// without a limit.
+const BACKGROUND_WAIT_CEILING_ENV: &str = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS";
+
 /// The answer to every permission request until a client can answer them.
 const PERMISSION_DENIED_MESSAGE: &str = "Hexe cannot answer permission requests yet.";
 
 /// One running `claude` process in its own process group. Dropping it kills the whole group, so
 /// a dropped session never leaves a process behind.
+///
+/// Only the I/O task reaps `claude` and signals its group, so no signal can reach the group id
+/// after `claude` was reaped and the id was given to another process. The session sends the
+/// task [`Control`] commands instead.
 #[derive(Debug)]
 pub(crate) struct ClaudeSession {
-    process_group: ProcessGroup,
-    close_input: Option<oneshot::Sender<()>>,
+    controls: mpsc::UnboundedSender<Control>,
     io_task: JoinHandle<()>,
+}
+
+/// What the session asks the I/O task to do.
+#[derive(Debug, Clone, Copy)]
+enum Control {
+    /// Close `claude`'s stdin.
+    CloseInput,
+    /// Send a signal to `claude`'s process group.
+    Signal(Signal),
 }
 
 impl ClaudeSession {
@@ -66,21 +84,19 @@ impl ClaudeSession {
     }
 
     /// Stops `claude` like the Python SDK's `close()`: closes stdin and waits, then sends
-    /// SIGTERM to the process group and waits, then sends SIGKILL. Dropping the session at the
-    /// end kills what is left of the group, such as servers `claude` started.
+    /// SIGTERM to the process group and waits, then sends SIGKILL and waits once more. The I/O
+    /// task is never cancelled, so it always sends `exited`, even when this gives up waiting.
     pub(crate) async fn stop(mut self) {
-        self.close_input.take();
+        self.control(Control::CloseInput);
         if self.wait_for_exit().await {
             return;
         }
-        self.process_group.signal(Signal::SIGTERM);
+        self.control(Control::Signal(Signal::SIGTERM));
         if self.wait_for_exit().await {
             return;
         }
-        self.process_group.signal(Signal::SIGKILL);
-        if !self.wait_for_exit().await {
-            self.io_task.abort();
-        }
+        self.control(Control::Signal(Signal::SIGKILL));
+        self.wait_for_exit().await;
     }
 
     /// Starts `cli` as `claude` and runs its I/O in a background task.
@@ -91,19 +107,21 @@ impl ClaudeSession {
         events: mpsc::UnboundedSender<SessionEvent>,
     ) -> io::Result<Self> {
         let mut child = command::claude_command(cli, project).spawn()?;
-        let process_group = ProcessGroup::led_by(&child)?;
+        let process_group = process_group_of(&child)?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or_else(|| not_piped("stdout"))?;
         let stderr = child.stderr.take().ok_or_else(|| not_piped("stderr"))?;
         tokio::spawn(copy_to_runner_stderr(stderr));
-        let (close_input, input_closed) = oneshot::channel();
-        let connection = Connection::new(stdin, prompt, events, process_group.clone());
-        let io_task = tokio::spawn(connection.run(child, stdout, input_closed));
-        Ok(Self {
-            process_group,
-            close_input: Some(close_input),
-            io_task,
-        })
+        let (controls, received) = mpsc::unbounded_channel();
+        let connection = Connection::new(stdin, prompt, events, process_group);
+        let io_task = tokio::spawn(connection.run(child, stdout, received));
+        Ok(Self { controls, io_task })
+    }
+
+    /// Sends a command to the I/O task. When the task has ended, `claude` was reaped and its
+    /// group swept, so there is nothing left to do.
+    fn control(&self, control: Control) {
+        let _ = self.controls.send(control);
     }
 
     /// Waits up to [`SHUTDOWN_GRACE`] for the process to exit and its I/O to end.
@@ -114,46 +132,26 @@ impl ClaudeSession {
 
 impl Drop for ClaudeSession {
     fn drop(&mut self) {
-        self.process_group.signal(Signal::SIGKILL);
+        self.control(Control::Signal(Signal::SIGKILL));
     }
 }
 
-/// The process group `claude` leads. Once `claude` has been reaped, its id can be given to an
-/// unrelated process, so the group then gets one last SIGKILL and no signal after that.
-#[derive(Debug, Clone)]
-struct ProcessGroup {
-    id: Pid,
-    swept: Arc<AtomicBool>,
+/// The process group `claude` leads. It was started with `process_group(0)`, so the group id
+/// is its process id.
+fn process_group_of(child: &Child) -> io::Result<Pid> {
+    let id = child
+        .id()
+        .ok_or_else(|| io::Error::other("claude exited before it got a process group"))?;
+    Ok(Pid::from_raw(i32::try_from(id).map_err(io::Error::other)?))
 }
 
-impl ProcessGroup {
-    /// The group of `child`, which was started with `process_group(0)`, so the group id is its
-    /// process id.
-    fn led_by(child: &Child) -> io::Result<Self> {
-        let id = child
-            .id()
-            .ok_or_else(|| io::Error::other("claude exited before it got a process group"))?;
-        Ok(Self {
-            id: Pid::from_raw(i32::try_from(id).map_err(io::Error::other)?),
-            swept: Arc::new(AtomicBool::new(false)),
-        })
-    }
-
-    /// Sends `signal` to every process in the group, unless the group was swept.
-    fn signal(&self, signal: Signal) {
-        if self.swept.load(Ordering::SeqCst) {
-            return;
-        }
-        match killpg(self.id, signal) {
-            Ok(()) | Err(Errno::ESRCH) => {}
-            Err(error) => eprintln!("cannot send {signal} to claude's process group: {error}"),
-        }
-    }
-
-    /// Kills what is left of the group right after `claude` was reaped, then stops signalling it.
-    fn sweep(&self) {
-        self.signal(Signal::SIGKILL);
-        self.swept.store(true, Ordering::SeqCst);
+/// Sends `signal` to every process in `group`. A group that no longer exists is fine.
+fn signal_group(group: Pid, signal: Signal) {
+    match killpg(group, signal) {
+        Ok(()) | Err(Errno::ESRCH) => {}
+        Err(error) => log(format_args!(
+            "cannot send {signal} to claude's process group: {error}"
+        )),
     }
 }
 
@@ -181,12 +179,14 @@ impl StdoutLines {
 
     /// The next line, or `None` once stdout has ended. A read error closes stdout, so
     /// `claude` gets an error when it writes instead of blocking on a full pipe.
+    ///
+    /// Cancel-safe: bytes of a line read before a cancellation stay in the buffer, and the next
+    /// call goes on with the same line.
     async fn next(&mut self) -> Option<String> {
         let reader = self.reader.as_mut()?;
-        self.buffer.clear();
         match reader.read_until(b'\n', &mut self.buffer).await {
-            Ok(0) => self.close(),
-            Ok(_) => Some(String::from_utf8_lossy(&self.buffer).into_owned()),
+            Ok(0) if self.buffer.is_empty() => self.close(),
+            Ok(_) => Some(String::from_utf8_lossy(&std::mem::take(&mut self.buffer)).into_owned()),
             Err(error) => {
                 log_io_error(error);
                 self.close()
@@ -202,12 +202,16 @@ impl StdoutLines {
 }
 
 /// Copies what `claude` writes to stderr to the runner's stderr. `claude` runs in its own
-/// process group, so writing to the terminal itself could stop it with SIGTTOU.
+/// process group, so writing to the terminal itself could stop it with SIGTTOU. When the
+/// runner's stderr fails, for example because the terminal was closed, the rest is discarded,
+/// so `claude` never gets an error for writing to stderr.
 async fn copy_to_runner_stderr(mut stderr: ChildStderr) {
-    tokio::io::copy(&mut stderr, &mut tokio::io::stderr())
+    if tokio::io::copy(&mut stderr, &mut tokio::io::stderr())
         .await
-        .map(drop)
-        .unwrap_or_else(log_io_error);
+        .is_err()
+    {
+        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+    }
 }
 
 /// The error for a standard stream that should be piped but is not.
@@ -227,7 +231,10 @@ struct Connection {
     prompt: Option<String>,
     mapper: EventMapper,
     events: mpsc::UnboundedSender<SessionEvent>,
-    process_group: ProcessGroup,
+    process_group: Pid,
+    result_received: bool,
+    session_state: Option<String>,
+    input_deadline: Option<Instant>,
 }
 
 impl Connection {
@@ -236,7 +243,7 @@ impl Connection {
         stdin: Option<ChildStdin>,
         prompt: String,
         events: mpsc::UnboundedSender<SessionEvent>,
-        process_group: ProcessGroup,
+        process_group: Pid,
     ) -> Self {
         Self {
             stdin,
@@ -246,6 +253,9 @@ impl Connection {
             mapper: EventMapper::default(),
             events,
             process_group,
+            result_received: false,
+            session_state: None,
+            input_deadline: None,
         }
     }
 
@@ -255,33 +265,49 @@ impl Connection {
         mut self,
         mut child: Child,
         stdout: ChildStdout,
-        input_closed: oneshot::Receiver<()>,
+        controls: mpsc::UnboundedReceiver<Control>,
     ) {
         self.initialize().await.unwrap_or_else(log_io_error);
         let mut lines = StdoutLines::new(stdout);
         let status = self
-            .serve_until_exit(&mut child, &mut lines, input_closed)
+            .serve_until_exit(&mut child, &mut lines, controls)
             .await;
-        self.process_group.sweep();
+        signal_group(self.process_group, Signal::SIGKILL);
         self.drain(&mut lines).await;
         self.emit(events::exited(exit_code(status)));
     }
 
-    /// Handles stdout lines and closes stdin when `input_closed` fires or its sender is
-    /// dropped, until `claude` exits. Returns its exit status.
+    /// Handles stdout lines, commands of the session and the end of a one-shot run until
+    /// `claude` exits, and reaps it. Returns its exit status.
     async fn serve_until_exit(
         &mut self,
         child: &mut Child,
         lines: &mut StdoutLines,
-        mut input_closed: oneshot::Receiver<()>,
+        mut controls: mpsc::UnboundedReceiver<Control>,
     ) -> io::Result<ExitStatus> {
+        let mut controls_open = true;
         loop {
+            let deadline = self.input_deadline;
             tokio::select! {
                 biased;
                 Some(line) = lines.next(), if lines.is_open() => self.handle_line(&line).await,
-                _ = &mut input_closed, if self.stdin.is_some() => self.end_input(),
+                control = controls.recv(), if controls_open => match control {
+                    Some(control) => self.apply(control),
+                    None => controls_open = false,
+                },
+                () = sleep_until(deadline.unwrap_or_else(Instant::now)),
+                    if deadline.is_some() && self.stdin.is_some() => self.end_input(),
                 status = child.wait() => return status,
             }
+        }
+    }
+
+    /// Carries out a command of the session. `claude` has not been reaped yet, so the group id
+    /// is still its own.
+    fn apply(&mut self, control: Control) {
+        match control {
+            Control::CloseInput => self.end_input(),
+            Control::Signal(signal) => signal_group(self.process_group, signal),
         }
     }
 
@@ -316,12 +342,39 @@ impl Connection {
         answered
     }
 
-    /// Reacts to control messages the way the SDK's `Query` does.
+    /// Reacts to control messages and to the end of a turn the way the SDK's `Query` does.
     async fn answer(&mut self, raw: &Value) -> io::Result<()> {
-        match str_at(raw, "/type") {
-            "control_response" => self.on_control_response(raw).await,
-            "control_request" => self.on_control_request(raw).await,
+        match (str_at(raw, "/type"), str_at(raw, "/subtype")) {
+            ("control_response", _) => self.on_control_response(raw).await,
+            ("control_request", _) => self.on_control_request(raw).await,
+            ("result", _) => {
+                self.on_result();
+                Ok(())
+            }
+            ("system", "session_state_changed") => {
+                self.on_session_state(str_at(raw, "/state"));
+                Ok(())
+            }
             _ => Ok(()),
+        }
+    }
+
+    /// A result ends the turn. Every session is a one-shot run until clients can send more
+    /// prompts, so the input ends once `claude` is idle, or when it does not report its state.
+    /// Otherwise the input ends at the latest after the background wait ceiling.
+    fn on_result(&mut self) {
+        self.result_received = true;
+        if matches!(self.session_state.as_deref(), None | Some("idle")) {
+            return self.end_input();
+        }
+        self.input_deadline = background_wait_ceiling().map(|ceiling| Instant::now() + ceiling);
+    }
+
+    /// The run ends when `claude` reports `idle` after a result.
+    fn on_session_state(&mut self, state: &str) {
+        self.session_state = Some(state.to_owned());
+        if state == "idle" && self.result_received {
+            self.end_input();
         }
     }
 
@@ -420,7 +473,7 @@ fn parse_line(line: &str) -> Option<Value> {
         return None;
     }
     serde_json::from_str(line)
-        .inspect_err(|error| eprintln!("corrupt line from claude: {error}"))
+        .inspect_err(|error| log(format_args!("corrupt line from claude: {error}")))
         .ok()
 }
 
@@ -429,9 +482,26 @@ fn exit_code(status: io::Result<ExitStatus>) -> Option<i32> {
     status.inspect_err(|error| log_io_error(error)).ok()?.code()
 }
 
+/// How long a one-shot run waits for `idle` after a result, or `None` for no limit.
+fn background_wait_ceiling() -> Option<Duration> {
+    let Some(millis) = std::env::var(BACKGROUND_WAIT_CEILING_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    else {
+        return Some(DEFAULT_BACKGROUND_WAIT_CEILING);
+    };
+    (millis > 0).then(|| Duration::from_millis(millis))
+}
+
 /// Logs an I/O error with `claude` that the session survives.
 fn log_io_error(error: impl Display) {
-    eprintln!("claude session I/O failed: {error}");
+    log(format_args!("claude session I/O failed: {error}"));
+}
+
+/// Writes a line to the runner's stderr. Unlike `eprintln!`, it does not panic when stderr is
+/// gone, for example after the terminal was closed.
+fn log(message: impl Display) {
+    let _ = writeln!(io::stderr(), "{message}");
 }
 
 /// A number for request ids, in place of the SDK's `os.urandom(4)`. It comes from the standard
@@ -591,6 +661,69 @@ cat >/dev/null"#,
         while matches!(kind, SessionEventKind::Other) {
             kind = next_kind(&mut events).await;
         }
+        session.stop().await;
+
+        assert!(matches!(kind, SessionEventKind::Started { .. }));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_without_state_ends_its_input_after_the_result() {
+        let folder = project_folder("one-shot");
+        let (sender, mut events) = mpsc::unbounded_channel();
+
+        let _session =
+            ClaudeSession::start_cli(&fake_claude(), &folder, "hi".to_string(), sender).unwrap();
+        let mut kind = next_kind(&mut events).await;
+        while !matches!(kind, SessionEventKind::Exited { .. }) {
+            kind = next_kind(&mut events).await;
+        }
+
+        assert_eq!(kind, SessionEventKind::Exited { exit_code: Some(0) });
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_ends_its_input_when_idle_follows_the_result() {
+        let folder = project_folder("idle");
+        let cli = script(
+            &folder,
+            r#"echo '{"type":"system","subtype":"session_state_changed","state":"running"}'
+echo '{"type":"result","is_error":false}'
+touch result-sent
+sleep 1
+echo '{"type":"system","subtype":"session_state_changed","state":"idle"}'
+cat >/dev/null"#,
+        );
+        let (sender, mut events) = mpsc::unbounded_channel();
+
+        let _session = ClaudeSession::start_cli(&cli, &folder, "hi".to_string(), sender).unwrap();
+        let mut kind = next_kind(&mut events).await;
+        while !matches!(kind, SessionEventKind::Exited { .. }) {
+            kind = next_kind(&mut events).await;
+        }
+
+        assert_eq!(kind, SessionEventKind::Exited { exit_code: Some(0) });
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn line_split_by_a_cancelled_read_is_kept_whole() {
+        let folder = project_folder("split");
+        let cli = script(
+            &folder,
+            r#"printf '{"type":"system",'
+touch half-written
+sleep 1
+echo '"subtype":"init","session_id":"s","model":"m"}'
+cat >/dev/null"#,
+        );
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let session = ClaudeSession::start_cli(&cli, &folder, "hi".to_string(), sender).unwrap();
+        wait_until(|| folder.join("half-written").exists()).await;
+
+        session.control(Control::CloseInput);
+        let kind = next_kind(&mut events).await;
         session.stop().await;
 
         assert!(matches!(kind, SessionEventKind::Started { .. }));

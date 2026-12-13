@@ -19,7 +19,8 @@ pub use socket::{Listener, bind, default_path};
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// Answers JSON-RPC requests on every connection the listener accepts until `shutdown`
-/// completes. Then it stops every agent session and returns. When accepting fails, for example
+/// completes. Then it closes the socket and releases the runner lock, so a new runner can start
+/// at once, stops every agent session and returns. When accepting fails, for example
 /// because the process ran out of file descriptors, it logs the error, waits a moment and tries
 /// again.
 pub async fn serve(listener: Listener, shutdown: impl Future<Output = ()>) {
@@ -28,6 +29,7 @@ pub async fn serve(listener: Listener, shutdown: impl Future<Output = ()>) {
         () = accept_connections(&listener, &sessions) => {}
         () = shutdown => {}
     }
+    drop(listener);
     sessions.stop_all().await;
 }
 
