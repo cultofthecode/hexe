@@ -5,21 +5,34 @@
 mod rpc;
 mod socket;
 
+use std::time::Duration;
+
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixStream;
+use tokio::time::sleep;
 
-pub use socket::{bind, default_path};
+pub use socket::{Listener, bind, default_path};
 
-/// Answers JSON-RPC requests on every connection the listener accepts until accepting fails.
-///
-/// # Errors
-///
-/// Returns the error that stopped the listener from accepting connections.
-pub async fn serve(listener: UnixListener) -> std::io::Result<()> {
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Answers JSON-RPC requests on every connection the listener accepts. Never returns: when
+/// accepting fails, for example because the process ran out of file descriptors, it logs the
+/// error, waits a moment and tries again.
+pub async fn serve(listener: Listener) {
     loop {
-        let (connection, _) = listener.accept().await?;
-        tokio::spawn(handle_connection(connection));
+        match listener.socket.accept().await {
+            Ok((connection, _)) => {
+                tokio::spawn(handle_connection(connection));
+            }
+            Err(error) => wait_after_accept_error(&error).await,
+        }
     }
+}
+
+/// Logs a failed `accept` and waits before the next one, so a lasting error does not spin.
+async fn wait_after_accept_error(error: &std::io::Error) {
+    eprintln!("cannot accept a connection: {error}");
+    sleep(ACCEPT_RETRY_DELAY).await;
 }
 
 /// Answers each request line until the client disconnects.

@@ -167,3 +167,15 @@ async fn bind_refuses_to_remove_a_file_that_is_not_a_socket() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep me");
     std::fs::remove_file(&path).unwrap();
 }
+
+#[tokio::test]
+async fn bind_refuses_while_another_runner_holds_the_lock() {
+    let path = temp_socket_path();
+    let _first = hexe_runner::bind(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    drop(UnixListener::bind(&path).unwrap());
+
+    let error = hexe_runner::bind(&path).unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+}
