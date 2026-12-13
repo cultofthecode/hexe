@@ -11,6 +11,10 @@ client *args:
     cargo build -p hexe-server
     cargo run -p hexe-client -- {{args}}
 
+# Run Hexe CLI (`hexe`)
+cli *args:
+    cargo run -p hexe-cli -- {{args}}
+
 # Format all code
 fmt:
     cargo fmt --all

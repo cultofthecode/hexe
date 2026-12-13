@@ -80,7 +80,7 @@ Create only the files a slice needs. A server slice with one pure function can b
 
 ### Current state
 
-The only feature today is the suite-level `initialize` handshake. It still lives in `shared/src/protocol.rs`, `server/src/rpc.rs` and `client/src/main.rs`. The client is still a command-line program, and GPUI is not a dependency yet. `APP_NAME` and the README still say "Hexe Code" where they mean the suite. `hexe-cli` does not exist yet. Create the folders above when the first feature needs them, not before.
+The only feature today is the suite-level `initialize` handshake. It still lives in `shared/src/protocol.rs`, `server/src/rpc.rs` and `client/src/main.rs`. The client is still a command-line program, and GPUI is not a dependency yet. `APP_NAME` and the README still say "Hexe Code" where they mean the suite. `hexe-cli` has the `hexe server …` commands and no modules yet. It does not start a local server yet. Create the folders above when the first feature needs them, not before.
 
 ## 3. Modules
 

@@ -14,11 +14,12 @@ Read the project context files before you write or change code:
 
 ### Workspace crates (`crates/`)
 
-The Cargo workspace has three crates, split by process:
+The Cargo workspace has four crates, split by process:
 
 - **`crates/shared`** (`hexe-shared`): The wire contract. The JSON-RPC 2.0 envelope (`jsonrpc.rs`), the protocol types (`protocol.rs`) and suite-wide constants (`lib.rs`).
 - **`crates/server`** (`hexe-server`): The WebSocket server. Transport (`lib.rs`), request routing (`rpc.rs`) and the binary (`main.rs`). End-to-end tests live in `crates/server/tests/`.
 - **`crates/client`** (`hexe-client`): The client application (`main.rs`) and the local server process (`local_server.rs`).
+- **`crates/cli`** (`hexe-cli`): Hexe CLI, the `hexe` binary. Command line parsing (`main.rs`), saved servers and `hexe server …` (`servers.rs`), the server connection (`rpc.rs`) and output and exit codes (`output.rs`). End-to-end tests live in `crates/cli/tests/`.
 
 `ARCHITECTURE.md` describes the target layout. New features go into `modules/<module>/features/<feature>/` and `protocol/<module>/<feature>.rs`.
 
