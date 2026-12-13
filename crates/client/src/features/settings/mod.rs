@@ -34,6 +34,17 @@ pub fn keep_runner_running(cx: &App) -> bool {
     cx.global::<Settings>().values.keep_runner_running
 }
 
+/// Whether Hexe Runner keeps running after the app closes, as saved in the settings file. It first
+/// waits until this app's last change is saved, then reads the file again, so it also sees a
+/// change another app instance saved. Blocks the calling thread, so the app calls it when it
+/// quits.
+pub fn saved_keep_runner_running(cx: &mut App) -> bool {
+    let settings = cx.global_mut::<Settings>();
+    settings.writer.flush();
+    settings.values = store::reload(settings.values);
+    settings.values.keep_runner_running
+}
+
 /// Calls `on_change` with the current value each time the settings change.
 pub fn observe_keep_runner_running(cx: &mut App, on_change: impl Fn(bool, &mut App) + 'static) {
     cx.observe_global::<Settings>(move |cx| on_change(keep_runner_running(cx), cx))

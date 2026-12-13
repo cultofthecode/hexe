@@ -1,6 +1,6 @@
 //! How many clients are connected, and whether the runner keeps running when none is.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -12,8 +12,7 @@ pub(crate) struct Lifetime {
     usage: Arc<watch::Sender<Usage>>,
 }
 
-/// The number of open client connections and the `keepRunning` setting that applies once none
-/// is left.
+/// The number of open client connections and the `keepRunning` setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Usage {
     connections: usize,
@@ -25,26 +24,12 @@ impl Usage {
     fn is_unused(self) -> bool {
         self.connections == 0 && !self.keep_running
     }
-
-    /// Counts one client less. When it was the last one, its `keepRunning` value, if it sent
-    /// one, decides from now on: the last client to leave decides whether the runner stops.
-    fn disconnect(&mut self, keep_running: Option<bool>) {
-        self.connections -= 1;
-        if self.connections > 0 {
-            return;
-        }
-        if let Some(keep_running) = keep_running {
-            self.keep_running = keep_running;
-        }
-    }
 }
 
-/// Counts one client connection until it is dropped, and holds the `keepRunning` value this
-/// client sent last.
+/// Counts one client connection until it is dropped.
 #[derive(Debug)]
 pub(crate) struct Connected {
     lifetime: Lifetime,
-    keep_running: Mutex<Option<bool>>,
 }
 
 impl Lifetime {
@@ -64,12 +49,18 @@ impl Lifetime {
         self.usage.send_modify(|usage| usage.connections += 1);
         Connected {
             lifetime: self.clone(),
-            keep_running: Mutex::new(None),
         }
     }
 
+    /// Records whether the runner keeps running when no client is connected. The last value any
+    /// client sent holds; a client that sends none, such as a probe, changes nothing.
+    pub(super) fn set_keep_running(&self, keep_running: bool) {
+        self.usage
+            .send_modify(|usage| usage.keep_running = keep_running);
+    }
+
     /// Resolves once the runner has been unused for `grace` without a break. A client that
-    /// connects within `grace` starts the wait over.
+    /// connects, or `keepRunning` turned on, within `grace` starts the wait over.
     pub(crate) async fn unused_for(&self, grace: Duration) {
         let mut usage = self.usage.subscribe();
         loop {
@@ -88,25 +79,17 @@ impl Lifetime {
 }
 
 impl Connected {
-    /// Records whether this client wants the runner to keep running after it leaves. It applies
-    /// if this client is the last one to disconnect.
-    pub(super) fn set_keep_running(&self, keep_running: bool) {
-        *self
-            .keep_running
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(keep_running);
+    /// The state this connection counts in.
+    pub(crate) fn lifetime(&self) -> &Lifetime {
+        &self.lifetime
     }
 }
 
 impl Drop for Connected {
     fn drop(&mut self) {
-        let keep_running = *self
-            .keep_running
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
         self.lifetime
             .usage
-            .send_modify(|usage| usage.disconnect(keep_running));
+            .send_modify(|usage| usage.connections -= 1);
     }
 }
 
@@ -135,21 +118,6 @@ mod tests {
         ];
 
         assert_eq!(unused, [true, false, false, false]);
-    }
-
-    #[test]
-    fn the_last_client_to_disconnect_decides() {
-        let mut last = usage(1, true);
-        let mut not_last = usage(2, true);
-        let mut silent = usage(1, true);
-
-        last.disconnect(Some(false));
-        not_last.disconnect(Some(false));
-        silent.disconnect(None);
-
-        assert_eq!(last, usage(0, false));
-        assert_eq!(not_last, usage(1, true));
-        assert_eq!(silent, usage(0, true));
     }
 
     #[tokio::test]
@@ -194,30 +162,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_last_client_with_keep_running_off_lets_the_runner_stop() {
+    async fn the_last_value_sent_holds_when_the_clients_leave() {
         let lifetime = Lifetime::new(true);
-        let keeping = lifetime.connect();
-        let stopping = lifetime.connect();
-        keeping.set_keep_running(true);
-        stopping.set_keep_running(false);
+        let first = lifetime.connect();
+        let second = lifetime.connect();
+        lifetime.set_keep_running(false);
+        drop(first);
 
-        drop(keeping);
-        drop(stopping);
+        drop(second);
 
         let unused = timeout(WAIT_LIMIT, lifetime.unused_for(GRACE)).await;
         assert!(unused.is_ok());
     }
 
     #[tokio::test]
-    async fn a_last_client_with_keep_running_on_keeps_the_runner() {
-        let lifetime = Lifetime::new(false);
-        let keeping = lifetime.connect();
-        let stopping = lifetime.connect();
-        keeping.set_keep_running(true);
-        stopping.set_keep_running(false);
+    async fn a_client_that_sends_nothing_does_not_change_the_value() {
+        let lifetime = Lifetime::new(true);
+        let deciding = lifetime.connect();
+        let probe = lifetime.connect();
+        lifetime.set_keep_running(false);
+        drop(deciding);
 
-        drop(stopping);
-        drop(keeping);
+        drop(probe);
+
+        let unused = timeout(WAIT_LIMIT, lifetime.unused_for(GRACE)).await;
+        assert!(unused.is_ok());
+    }
+
+    #[tokio::test]
+    async fn turning_keep_running_on_keeps_an_unused_runner() {
+        let lifetime = Lifetime::new(false);
+
+        lifetime.set_keep_running(true);
 
         let unused = timeout(LONGER_THAN_GRACE, lifetime.unused_for(GRACE)).await;
         assert!(unused.is_err());

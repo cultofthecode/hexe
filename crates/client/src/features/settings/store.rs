@@ -83,6 +83,18 @@ pub(super) fn open() -> (Values, Writer) {
     }
 }
 
+/// The settings saved in the file now, for example by another app instance, or `fallback` when
+/// the file cannot be found or read.
+pub(super) fn reload(fallback: Values) -> Values {
+    let Ok(path) = settings_path() else {
+        return fallback;
+    };
+    load(&path).unwrap_or_else(|error| {
+        eprintln!("cannot read settings from {}: {error}", path.display());
+        fallback
+    })
+}
+
 /// Saves each change received until every sender is dropped.
 fn save_each(path: &Path, received: mpsc::Receiver<Values>) {
     for values in received {

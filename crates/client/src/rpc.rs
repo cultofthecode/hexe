@@ -11,8 +11,10 @@ use std::time::Duration;
 use std::{fmt, io, thread};
 
 use gpui::{App, AppContext, Context, Entity, Global, SharedString};
-use hexe_shared::jsonrpc::{ErrorObject, Request, RequestId, Response};
-use hexe_shared::protocol::{INITIALIZE, InitializeParams, InitializeResult, PROTOCOL_VERSION};
+use hexe_shared::jsonrpc::{ErrorObject, METHOD_NOT_FOUND, Request, RequestId, Response};
+use hexe_shared::protocol::{
+    INITIALIZE, InitializeParams, InitializeResult, PROTOCOL_VERSION, UNSUPPORTED_PROTOCOL_VERSION,
+};
 use hexe_shared::{APP_NAME, RUNNER_NAME};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -114,7 +116,6 @@ impl Endpoint {
             cx.update(|cx| apply_local_runner(outcome, target, cx)).ok();
         })
         .detach();
-        send_keep_running_on_quit(&endpoint, cx);
         endpoint
     }
 
@@ -139,6 +140,16 @@ impl Endpoint {
     pub fn set_keep_running(&mut self, keep_running: bool, cx: &mut Context<Self>) {
         self.keep_running = keep_running;
         self.send_keep_running(cx);
+    }
+
+    /// Records `keep_running` and returns the call that tells the connected runner, for the app
+    /// to await when it quits. `None` when no runner is connected.
+    pub fn keep_running_on_quit(
+        &mut self,
+        keep_running: bool,
+    ) -> Option<impl Future<Output = ()> + use<>> {
+        self.keep_running = keep_running;
+        self.keep_running_call()
     }
 
     /// Tells the connected runner whether to keep running, in the background.
@@ -183,23 +194,6 @@ impl Endpoint {
     }
 }
 
-/// Sends the current `keepRunning` value again when the app quits, and waits for the answer, so
-/// a change made just before the quit is not lost with a background task that never ran.
-fn send_keep_running_on_quit(endpoint: &Entity<Endpoint>, cx: &mut App) {
-    let endpoint = endpoint.downgrade();
-    cx.on_app_quit(move |cx| {
-        let call = endpoint
-            .upgrade()
-            .and_then(|endpoint| endpoint.read(cx).keep_running_call());
-        async move {
-            if let Some(call) = call {
-                call.await;
-            }
-        }
-    })
-    .detach();
-}
-
 /// Starts the local runner if needed, connects to it and performs the handshake. Runs on the
 /// [`Runtime`].
 async fn connect_local_runner(keep_running: bool) -> io::Result<Connection> {
@@ -209,8 +203,8 @@ async fn connect_local_runner(keep_running: bool) -> io::Result<Connection> {
 
 /// Connects to the runner at `socket`, and tries once more after a failure that a new runner can
 /// fix. A runner that stops because it was unused can accept the probe of
-/// [`local_runner::ensure_running`] and then close before the handshake. The second try finds
-/// no runner and starts a new one.
+/// [`local_runner::ensure_running`] and then close before the handshake. A runner this client
+/// cannot talk to is stopped. In both cases the second try finds no runner and starts a new one.
 async fn connect_with_retry(socket: &Path, keep_running: bool) -> io::Result<Connection> {
     match connect_once(socket, keep_running).await {
         Err(error) if is_worth_retrying(&error) => connect_once(socket, keep_running).await,
@@ -218,34 +212,79 @@ async fn connect_with_retry(socket: &Path, keep_running: bool) -> io::Result<Con
     }
 }
 
-/// Starts the runner at `socket` if needed, connects to it and performs the handshake.
+/// Starts the runner at `socket` if needed, connects to it, performs the handshake and tells it
+/// whether to keep running. Stops a runner that is outdated, so the next try can start a new one.
 async fn connect_once(socket: &Path, keep_running: bool) -> io::Result<Connection> {
     local_runner::ensure_running(socket, keep_running).await?;
-    let connection = Connection::open(local_runner::connect(socket).await?);
-    handshake(&connection).await?;
-    Ok(connection)
+    let stream = local_runner::connect(socket).await?;
+    let runner = local_runner::peer_pid(&stream);
+    let connection = Connection::open(stream);
+    match introduce(&connection, keep_running).await? {
+        Ok(()) => Ok(connection),
+        Err(CallError::Rpc(error)) if is_outdated(&error) => replace_outdated(runner, &error).await,
+        Err(CallError::Closed) => Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            format!("{RUNNER_NAME} closed the connection during the handshake"),
+        )),
+        Err(error) => Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+    }
 }
 
-/// Whether a second try can succeed: not when the socket's directory is unsafe, and not after a
-/// timeout, which would only make the user wait twice as long.
-fn is_worth_retrying(error: &io::Error) -> bool {
-    !matches!(
-        error.kind(),
-        io::ErrorKind::PermissionDenied | io::ErrorKind::TimedOut
-    )
-}
-
-/// Performs the `initialize` handshake, giving up after [`HANDSHAKE_TIMEOUT`].
-async fn handshake(connection: &Connection) -> io::Result<InitializeResult> {
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, connection.initialize())
+/// Performs the `initialize` handshake and tells the runner whether to keep running, giving up
+/// after [`HANDSHAKE_TIMEOUT`].
+async fn introduce(
+    connection: &Connection,
+    keep_running: bool,
+) -> io::Result<Result<(), CallError>> {
+    let calls = async {
+        connection.initialize().await?;
+        local_runner::set_keep_running(connection, keep_running).await
+    };
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, calls)
         .await
         .map_err(|_| {
             io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("{RUNNER_NAME} did not answer the handshake in time"),
             )
-        })?
-        .map_err(io::Error::other)
+        })
+}
+
+/// Whether the runner is from another version of Hexe: it speaks another protocol version, or it
+/// does not know a method this client needs, such as `lifetime/setKeepRunning`.
+fn is_outdated(error: &ErrorObject) -> bool {
+    matches!(error.code, UNSUPPORTED_PROTOCOL_VERSION | METHOD_NOT_FOUND)
+}
+
+/// Stops the outdated runner with the process id `runner`, so the next try starts the runner of
+/// this version. Fails with a reason a retry cannot fix when the runner cannot be stopped.
+async fn replace_outdated(runner: Option<i32>, error: &ErrorObject) -> io::Result<Connection> {
+    if let Err(stop_error) = local_runner::stop_outdated(runner).await {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "{RUNNER_NAME} is from another version ({error}) and cannot be stopped: {stop_error}"
+            ),
+        ));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::ConnectionReset,
+        format!("stopped an outdated {RUNNER_NAME}: {error}"),
+    ))
+}
+
+/// Whether a second try can succeed: only after the runner went away or closed the connection.
+/// Other failures, such as an unsafe socket directory, a timeout or a runner that cannot be
+/// replaced, would only fail again.
+fn is_worth_retrying(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
 }
 
 /// Shows the outcome of connecting to the local runner on `endpoint`, and tells a connected
@@ -697,20 +736,59 @@ mod tests {
         })
     }
 
-    /// Reads the `initialize` request on `stream` and answers it.
+    /// Answers the `initialize` request on `stream`, then the `lifetime/setKeepRunning` request.
     fn answer_initialize(stream: std::os::unix::net::UnixStream) {
-        use std::io::{BufRead, Write};
-        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        let request: Request = serde_json::from_str(&line).unwrap();
-        let result = InitializeResult {
+        let initialize = InitializeResult {
             protocol_version: PROTOCOL_VERSION,
             server_name: RUNNER_NAME.into(),
         };
-        let response = Response::new(Some(request.id), Ok(serde_json::to_value(result).unwrap()));
+        let results = [serde_json::to_value(initialize).unwrap(), json!({})];
+        answer_requests(stream, results.map(Ok));
+    }
+
+    /// Answers one request on `stream` with each of `results`, in order.
+    fn answer_requests<const N: usize>(
+        stream: std::os::unix::net::UnixStream,
+        results: [Result<Value, ErrorObject>; N],
+    ) {
+        use std::io::{BufRead, Write};
+        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
         let mut writer = stream;
-        writeln!(writer, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+        for result in results {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let request: Request = serde_json::from_str(&line).unwrap();
+            let response = Response::new(Some(request.id), result);
+            writeln!(writer, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_runner_of_another_version_is_outdated() {
+        let other_version = ErrorObject::new(UNSUPPORTED_PROTOCOL_VERSION, "v2");
+        let unknown_method = ErrorObject::new(METHOD_NOT_FOUND, "lifetime/setKeepRunning");
+        let other_error = ErrorObject::new(-32001, "something else");
+
+        let outdated = [&other_version, &unknown_method, &other_error].map(is_outdated);
+
+        assert_eq!(outdated, [true, true, false]);
+    }
+
+    #[test]
+    fn only_a_runner_that_went_away_is_worth_a_second_try() {
+        let kinds = [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::Unsupported,
+            io::ErrorKind::InvalidData,
+        ];
+
+        let retried = kinds.map(|kind| is_worth_retrying(&io::Error::from(kind)));
+
+        assert_eq!(retried, [true, true, true, false, false, false, false]);
     }
 
     #[tokio::test]

@@ -68,7 +68,7 @@ async fn handle_connection(connection: UnixStream, sessions: Sessions, connected
     let (reader, mut writer) = connection.into_split();
     let mut lines = BufReader::new(reader).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        let reply = rpc::handle_text(&line, &sessions, &connected).await + "\n";
+        let reply = rpc::handle_text(&line, &sessions, connected.lifetime()).await + "\n";
         if writer.write_all(reply.as_bytes()).await.is_err() {
             break;
         }
