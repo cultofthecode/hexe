@@ -104,16 +104,16 @@ The runner starts the installed `claude` binary itself and speaks its stream-jso
 - **Read.** Each stdout line is one JSON message. Blank lines and lines that do not start with `{` are skipped. The adapter maps each message to shared session events. Permission prompts arrive as `control_request` messages with the subtype `can_use_tool`. The adapter answers with a `control_response`: `allow` with `updatedInput` (the original input if unchanged), or `deny` with a message. A `control_cancel_request` withdraws a pending request: the adapter stops waiting for it and sends no answer, as the SDK does. A control request with a subtype the adapter does not handle gets an `error` response.
 - **End of a run.** A `result` message ends a turn. An interactive session, such as one in Hexe Code, keeps stdin open after a turn and waits for the next prompt until it is stopped. Only a one-shot run, which sends a single prompt, ends on its own. It keeps stdin open until `claude` reports `session_state_changed` with the state `idle` after a result, because background tasks can still start turns and ask for permission. If `idle` does not come within `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` (10 minutes by default, `0` waits without a limit) after the result, the run ends anyway, as in the SDK. The adapter then closes stdin, and `claude` exits on its own.
 - **Interrupt.** To stop a turn, the adapter sends an `interrupt` control request. `claude` ends the turn with a `result` and waits for the next prompt.
-- **Stop.** To stop the session, the adapter closes stdin and waits 5 seconds for `claude` to exit. In that time `claude` writes its session file. If `claude` is still running, the adapter sends SIGTERM and waits 5 more seconds, then kills it. `claude` starts its own children (MCP servers, shell commands, background tasks), and a signal to `claude` alone does not reach them. So the adapter starts `claude` in its own process group and sends SIGTERM and SIGKILL to the whole group. The adapter also stops the group when a session is dropped, so a dropped session never leaves a process behind. All of this is async `tokio` I/O.
+- **Stop.** To stop the session, the adapter closes stdin and waits 5 seconds for `claude` to exit. In that time `claude` writes its session file. If `claude` is still running, the adapter sends SIGTERM and waits 5 more seconds, then kills it. `claude` starts its own children (MCP servers, shell commands, background tasks), and a signal to `claude` alone does not reach them. So the adapter starts `claude` in its own process group and sends SIGTERM and SIGKILL to the whole group. After `claude` has exited, the adapter sends SIGKILL to the group once more, so children that outlive `claude` do not stay behind. The adapter also kills the group when a session is dropped, so a dropped session never leaves a process behind. When the runner gets SIGTERM or SIGINT, it stops every session this way before it exits. If the runner itself is killed with SIGKILL, `claude` sees its stdin close and exits, but its children can outlive it. All of this is async `tokio` I/O.
 - **Sign-in.** Hexe never reads, stores or forwards Claude credentials. `claude` uses the user's own sign-in: a Claude subscription, an API key or a cloud provider. Anthropic's legal and compliance page for Claude Code allows a user to sign in to the unmodified Claude Code binary with their own subscription. It forbids apps that offer claude.ai login themselves, handle Claude tokens, or pay for or resell usage on behalf of their users. Hexe does none of these. For the same reason, the runner never modifies the binary and never removes any of its sign-in methods.
 
 #### Shared session events
 
-Every adapter maps its agent's output to these events. Each event also carries the agent's raw message.
+Every adapter maps its agent's output to these events. They are wire types in `hexe_shared::protocol::sessions` (`SessionEvent`), because the runner sends them to clients. Each event also carries the agent's raw message in `raw`.
 
 | Event | Meaning | Claude Code source |
 |-------|---------|--------------------|
-| `started` | The session is ready. It has an agent session id and a model. | `system` with the subtype `init` |
+| `started` | The session is ready. It has an agent session id and a model. Sent once per session. | The first `system` with the subtype `init` |
 | `message` | Text from the agent. | `text` block in an `assistant` message |
 | `tool_call` | The agent calls a tool. It has an id, a name and the input. | `tool_use` block in an `assistant` message |
 | `tool_result` | A tool call ended. It has the call id and shows if the call failed. | `tool_result` block in a `user` message |
@@ -121,17 +121,16 @@ Every adapter maps its agent's output to these events. Each event also carries t
 | `permission_cancelled` | The agent withdrew a permission request. The runner drops the prompt and sends no answer. | `control_cancel_request` with the request id |
 | `usage` | Tokens of the turn: input, output, cache read and cache creation. Also the session's running cost, not the cost of the turn. | `usage` and `total_cost_usd` in `result` |
 | `done` | The turn ended, with or without an error. | `result` |
+| `exited` | The agent process ended. It has the exit code, or none when a signal ended it. Always the last event of a session. | The runner, when the process has ended. `raw` is `null`. |
+| `other` | Any other message (hook output, rate limits, state changes, a later `init`). Only `raw` carries it. | Any other message |
 
-Other messages (hook output, rate limits, state changes) keep only the raw message. Codex fits the same set: its agent messages, command and file-change items, approval requests and turn completion map to `message`, `tool_call`, `tool_result`, `permission_request`, `usage` and `done`.
+These rules answer the questions the HEX-8 spike left open:
 
-`crates/runner/examples/claude_proof.rs` is a throwaway proof of this design. It starts `claude`, prints the shared events, allows permission requests and stops the session. It runs one prompt, and it signals only the `claude` process.
+- **Subagents.** `message`, `tool_call` and `tool_result` have a `parentToolUseId`. It is the id of the tool call that started the subagent, taken from the message's `parent_tool_use_id`, and it is `null` for the main agent. A client can group subagent output under that tool call.
+- **A process that ends without a `result`.** `exited` is sent whenever the process ends: after a normal stop, after a crash or after a failed sign-in. A `done` without a later `exited` means the session waits for the next prompt. An `exited` without a `done` for the current turn means the turn failed.
+- **`started` once or per turn.** `claude` can send `system` `init` at the start of every turn. The adapter sends `started` only for the first one, and maps later ones to `other`. A client sees exactly one `started` per session, and no detail is lost.
 
-#### Open questions for HEX-9
-
-- **Subagents.** Messages from a subagent carry a `parent_tool_use_id`. The events need a field for it, or subagent text and tool calls look like the main agent's.
-- **A process that ends without a `result`.** A crash or a failed sign-in ends `claude` without a `done`. The events need a terminal event with the exit status, or the session looks busy forever.
-- **`started` once or per turn.** `claude` may send `system` `init` at the start of every turn. A run with two prompts decides if `started` is emitted once per session or the adapter deduplicates it.
-
+A message that maps to no event, for example an `assistant` message with only a thinking block, becomes `other`, so every message reaches the client. Codex fits the same set: its agent messages, command and file-change items, approval requests and turn completion map to `message`, `tool_call`, `tool_result`, `permission_request`, `usage` and `done`.
 ### Keep the future open
 
 Later modules may run as services, on a server or locally, and call the runner. Nothing for them is built now. These rules keep that path open:
@@ -168,6 +167,7 @@ Skip this step if the slice does not cross the wire.
    #[serde(rename_all = "camelCase")]
    pub struct SessionStartParams {
        pub project_path: String,
+       pub prompt: String,
    }
 
    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

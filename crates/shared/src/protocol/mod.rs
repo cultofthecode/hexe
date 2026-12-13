@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod sessions;
+
 /// Version of the Hexe Code protocol. Bump it on breaking changes.
 pub const PROTOCOL_VERSION: u32 = 1;
 

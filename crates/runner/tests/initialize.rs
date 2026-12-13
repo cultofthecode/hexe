@@ -23,7 +23,7 @@ fn temp_socket_path() -> PathBuf {
 fn start_runner() -> PathBuf {
     let path = temp_socket_path();
     let listener = hexe_runner::bind(&path).unwrap();
-    tokio::spawn(hexe_runner::serve(listener));
+    tokio::spawn(hexe_runner::serve(listener, std::future::pending()));
     path
 }
 
@@ -150,7 +150,7 @@ async fn bind_replaces_socket_left_by_crashed_runner() {
     drop(UnixListener::bind(&path).unwrap());
 
     let listener = hexe_runner::bind(&path).unwrap();
-    tokio::spawn(hexe_runner::serve(listener));
+    tokio::spawn(hexe_runner::serve(listener, std::future::pending()));
     let response = exchange(&path, &initialize_request(PROTOCOL_VERSION)).await;
 
     assert!(response.into_result().is_ok());
