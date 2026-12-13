@@ -1,9 +1,14 @@
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use gpui::App;
+use hexe_shared::RUNNER_NAME;
+use nix::errno::Errno;
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::sleep;
@@ -12,44 +17,129 @@ const STARTUP_ATTEMPTS: u32 = 50;
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const GROUP_AND_OTHER_BITS: u32 = 0o077;
 
-/// A runner process started by the client. It is stopped when this value is dropped.
+/// How long the app waits at quit for the runner it started to stop its agent sessions and exit,
+/// before it kills the runner. The runner's own worst case for stopping a session is 10 seconds.
+const STOP_GRACE: Duration = Duration::from_secs(10);
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// A runner process started by the client. When this value is dropped, the runner gets SIGTERM:
+/// it then stops its agent sessions cleanly and exits on its own.
 #[derive(Debug)]
 pub struct LocalRunner {
     process: Child,
 }
 
-impl LocalRunner {
-    /// Stops the runner process.
-    fn stop(&mut self) -> io::Result<()> {
-        self.process.start_kill()
+impl Drop for LocalRunner {
+    fn drop(&mut self) {
+        self.terminate();
     }
 }
 
-/// Stops `runner` when the app quits, so the app leaves no runner behind that it started.
-pub fn stop_on_quit(runner: LocalRunner, cx: &mut App) {
-    let mut runner = Some(runner);
-    cx.on_app_quit(move |_| {
-        let stopped = runner.take().map(|mut runner| runner.stop());
-        async move {
-            if let Some(Err(error)) = stopped {
-                eprintln!("cannot stop {}: {error}", hexe_shared::RUNNER_NAME);
-            }
+impl LocalRunner {
+    /// Sends SIGTERM, waits up to `grace` for the runner to exit, then kills it. Blocks the
+    /// calling thread.
+    fn stop(&mut self, grace: Duration) {
+        self.terminate();
+        if !self.exits_within(grace) {
+            self.process.start_kill().ok();
         }
-    })
-    .detach();
+    }
+
+    /// Sends SIGTERM, unless the process has already been reaped.
+    fn terminate(&self) {
+        let Some(id) = self.process.id().and_then(|id| i32::try_from(id).ok()) else {
+            return;
+        };
+        match kill(Pid::from_raw(id), Signal::SIGTERM) {
+            Ok(()) | Err(Errno::ESRCH) => {}
+            Err(error) => eprintln!("cannot stop {RUNNER_NAME}: {error}"),
+        }
+    }
+
+    /// Whether the process exits within `grace`. Blocks the calling thread.
+    fn exits_within(&mut self, grace: Duration) -> bool {
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            if self.has_exited() {
+                return true;
+            }
+            std::thread::sleep(STOP_POLL_INTERVAL);
+        }
+        self.has_exited()
+    }
+
+    /// Whether the process has exited. A process whose state cannot be read counts as exited.
+    fn has_exited(&mut self) -> bool {
+        !matches!(self.process.try_wait(), Ok(None))
+    }
 }
 
-/// Starts the local runner unless one already listens at `socket`, and waits until it accepts
-/// connections.
-pub async fn ensure_running(socket: &Path) -> io::Result<Option<LocalRunner>> {
+/// Holds the runner the client started. The app stops it when it quits, also while the client is
+/// still waiting for it to listen or for its handshake.
+#[derive(Debug, Clone, Default)]
+pub struct StartedRunner(Arc<Mutex<Option<LocalRunner>>>);
+
+impl StartedRunner {
+    /// An empty holder whose runner, once kept, is stopped when the app quits.
+    pub fn stopped_on_quit(cx: &mut App) -> Self {
+        let started = Self::default();
+        let on_quit = started.clone();
+        cx.on_app_quit(move |_| {
+            on_quit.stop(STOP_GRACE);
+            async {}
+        })
+        .detach();
+        started
+    }
+
+    /// Keeps `runner` as the runner the client started.
+    fn keep(&self, runner: LocalRunner) {
+        *self.lock() = Some(runner);
+    }
+
+    /// Drops the kept runner, which sends it SIGTERM.
+    fn release(&self) {
+        self.lock().take();
+    }
+
+    /// Forgets the kept runner if it has already exited, for example because another runner
+    /// took the socket first. This is best-effort: a runner that exits a moment later stays
+    /// kept, which is harmless, because stopping it only signals that runner's own process.
+    fn release_if_exited(&self) {
+        let mut slot = self.lock();
+        if slot.as_mut().is_some_and(LocalRunner::has_exited) {
+            slot.take();
+        }
+    }
+
+    /// Stops the kept runner, if any. See [`LocalRunner::stop`].
+    fn stop(&self, grace: Duration) {
+        let runner = self.lock().take();
+        if let Some(mut runner) = runner {
+            runner.stop(grace);
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<LocalRunner>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Starts the local runner unless one already listens at `socket`, keeps it in `started` and
+/// waits until it accepts connections. A runner that does not start in time is stopped again.
+pub async fn ensure_running(socket: &Path, started: &StartedRunner) -> io::Result<()> {
     match connect(socket).await {
-        Ok(_) => return Ok(None),
+        Ok(_) => return Ok(()),
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Err(error),
         Err(_) => {}
     }
-    let runner = LocalRunner { process: spawn()? };
-    wait_until_listening(socket).await?;
-    Ok(Some(runner))
+    started.keep(LocalRunner { process: spawn()? });
+    if let Err(error) = wait_until_listening(socket).await {
+        started.release();
+        return Err(error);
+    }
+    started.release_if_exited();
+    Ok(())
 }
 
 /// Opens a connection to the runner's socket, but only when the socket's directory is private to
@@ -97,15 +187,12 @@ pub fn socket_path() -> io::Result<PathBuf> {
 
 fn spawn() -> io::Result<Child> {
     let binary = runner_binary()?;
-    Command::new(&binary)
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("cannot start {}: {error}", binary.display()),
-            )
-        })
+    Command::new(&binary).spawn().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot start {}: {error}", binary.display()),
+        )
+    })
 }
 
 /// The `hexe-runner` binary is expected next to the client binary.
@@ -129,6 +216,8 @@ async fn wait_until_listening(socket: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::process::ExitStatusExt;
+
     use super::*;
 
     fn temp_dir_path(name: &str) -> PathBuf {
@@ -156,25 +245,60 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let socket = dir.join(hexe_shared::RUNNER_SOCKET_FILE);
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let started = StartedRunner::default();
 
-        let started = ensure_running(&socket).await.unwrap();
+        ensure_running(&socket, &started).await.unwrap();
 
-        assert!(started.is_none());
+        assert!(started.lock().is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
-    async fn stop_ends_the_runner_process() {
-        let process = Command::new("sleep")
-            .arg("30")
-            .kill_on_drop(true)
+    async fn stop_sends_sigterm_first() {
+        let process = Command::new("sleep").arg("30").spawn().unwrap();
+        let started = StartedRunner::default();
+        started.keep(LocalRunner { process });
+        let mut runner = started.lock().take().unwrap();
+
+        runner.stop(Duration::from_secs(5));
+
+        let status = runner.process.wait().await.unwrap();
+        assert_eq!(status.signal(), Some(Signal::SIGTERM as i32));
+    }
+
+    #[tokio::test]
+    async fn stop_kills_a_runner_that_ignores_sigterm() {
+        let process = Command::new("sh")
+            .args(["-c", "trap '' TERM; echo ready; sleep 30"])
+            .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         let mut runner = LocalRunner { process };
+        wait_for_ready(&mut runner).await;
 
-        runner.stop().unwrap();
+        runner.stop(Duration::from_millis(200));
 
         let status = runner.process.wait().await.unwrap();
-        assert!(!status.success());
+        assert_eq!(status.signal(), Some(Signal::SIGKILL as i32));
+    }
+
+    #[tokio::test]
+    async fn release_if_exited_forgets_a_runner_that_already_exited() {
+        let mut process = Command::new("true").spawn().unwrap();
+        process.wait().await.unwrap();
+        let started = StartedRunner::default();
+        started.keep(LocalRunner { process });
+
+        started.release_if_exited();
+
+        assert!(started.lock().is_none());
+    }
+
+    /// Waits until the shell has installed its SIGTERM trap and printed "ready".
+    async fn wait_for_ready(runner: &mut LocalRunner) {
+        use tokio::io::AsyncBufReadExt;
+        let stdout = runner.process.stdout.take().unwrap();
+        let mut lines = tokio::io::BufReader::new(stdout).lines();
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
     }
 }

@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::time::Duration;
 use std::{fmt, io, thread};
 
 use gpui::{App, AppContext, Entity, Global, SharedString};
@@ -17,10 +18,14 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
+use tokio::net::unix::OwnedWriteHalf;
 use tokio::runtime::{Builder, Handle};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::local_runner::{self, LocalRunner};
+use crate::local_runner::{self, StartedRunner};
+
+/// How long the client waits for the runner to answer `initialize`.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The tokio runtime that does the runner I/O of the whole app, on a thread of its own. It is a
 /// GPUI global, installed by [`init`], and it stops when it is dropped.
@@ -87,20 +92,13 @@ pub struct Endpoint {
     connection: Option<Connection>,
 }
 
-/// What connecting to the local runner gives: the connection, and the runner process when the
-/// client started it.
-#[derive(Debug)]
-struct LocalRunnerLink {
-    connection: Connection,
-    started: Option<LocalRunner>,
-}
-
 impl Endpoint {
     /// The local runner. Starts it when none is running and connects to it in the background. A
     /// runner the client started is stopped when the app quits.
     pub fn local_runner(cx: &mut App) -> Entity<Self> {
         let endpoint = cx.new(|_| Self::connecting(RUNNER_NAME));
-        let connecting = cx.global::<Runtime>().spawn(connect_local_runner());
+        let started = StartedRunner::stopped_on_quit(cx);
+        let connecting = cx.global::<Runtime>().spawn(connect_local_runner(started));
         let target = endpoint.clone();
         cx.spawn(async move |cx| {
             let outcome = connecting.await.unwrap_or_else(|_| Err(runtime_stopped()));
@@ -148,38 +146,39 @@ impl Endpoint {
     }
 }
 
-/// Starts the local runner if needed, connects to it and performs the handshake. Runs on the
-/// [`Runtime`]. A runner it started is stopped again if a later step fails.
-async fn connect_local_runner() -> io::Result<LocalRunnerLink> {
+/// Starts the local runner if needed, keeping it in `started`, connects to it and performs the
+/// handshake. Runs on the [`Runtime`].
+async fn connect_local_runner(started: StartedRunner) -> io::Result<Connection> {
     let socket = local_runner::socket_path()?;
-    let started = local_runner::ensure_running(&socket).await?;
+    local_runner::ensure_running(&socket, &started).await?;
     let connection = Connection::open(local_runner::connect(&socket).await?);
-    connection.initialize().await.map_err(io::Error::other)?;
-    Ok(LocalRunnerLink {
-        connection,
-        started,
-    })
+    handshake(&connection).await?;
+    Ok(connection)
+}
+
+/// Performs the `initialize` handshake, giving up after [`HANDSHAKE_TIMEOUT`].
+async fn handshake(connection: &Connection) -> io::Result<InitializeResult> {
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, connection.initialize())
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{RUNNER_NAME} did not answer the handshake in time"),
+            )
+        })?
+        .map_err(io::Error::other)
 }
 
 /// Shows the outcome of connecting to the local runner on `endpoint`.
-fn apply_local_runner(
-    outcome: io::Result<LocalRunnerLink>,
-    endpoint: Entity<Endpoint>,
-    cx: &mut App,
-) {
-    let link = match outcome {
-        Ok(link) => link,
+fn apply_local_runner(outcome: io::Result<Connection>, endpoint: Entity<Endpoint>, cx: &mut App) {
+    let connection = match outcome {
+        Ok(connection) => connection,
         Err(error) => {
             return update_endpoint(&endpoint, cx, |endpoint| endpoint.failed(error.to_string()));
         }
     };
-    if let Some(runner) = link.started {
-        local_runner::stop_on_quit(runner, cx);
-    }
-    watch_for_close(endpoint.clone(), link.connection.clone(), cx);
-    update_endpoint(&endpoint, cx, |endpoint| {
-        endpoint.connected(link.connection)
-    });
+    watch_for_close(endpoint.clone(), connection.clone(), cx);
+    update_endpoint(&endpoint, cx, |endpoint| endpoint.connected(connection));
 }
 
 /// Marks `endpoint` as failed when the endpoint closes `connection`.
@@ -302,25 +301,39 @@ impl Connection {
     }
 }
 
-/// Writes each call as one line and hands each response line to its caller, until the endpoint
-/// closes the connection or every [`Connection`] is dropped.
+/// Sends each call as one line and hands each response line to its caller, until the endpoint
+/// closes the connection, sends a line that is not a response to a numeric request id, or every
+/// [`Connection`] is dropped. Writing runs in its own task, so a full socket buffer never stops
+/// the reading of responses.
 async fn run(stream: UnixStream, mut calls: mpsc::UnboundedReceiver<Call>) {
-    let (reader, mut writer) = stream.into_split();
+    let (reader, writer) = stream.into_split();
+    let (outgoing, to_write) = mpsc::unbounded_channel();
+    tokio::spawn(write_lines(writer, to_write));
     let mut lines = BufReader::new(reader).lines();
     let mut pending = Pending::default();
     loop {
         tokio::select! {
             call = calls.recv() => {
                 let Some(call) = call else { break };
-                let line = pending.register(call);
-                if writer.write_all(line.as_bytes()).await.is_err() {
+                if outgoing.send(pending.register(call)).is_err() {
                     break;
                 }
             }
             line = lines.next_line() => {
                 let Ok(Some(line)) = line else { break };
-                pending.resolve(&line);
+                if !pending.resolve(&line) {
+                    break;
+                }
             }
+        }
+    }
+}
+
+/// Writes each line to the endpoint until the connection fails or no more lines come.
+async fn write_lines(mut writer: OwnedWriteHalf, mut lines: mpsc::UnboundedReceiver<String>) {
+    while let Some(line) = lines.recv().await {
+        if writer.write_all(line.as_bytes()).await.is_err() {
+            break;
         }
     }
 }
@@ -341,18 +354,21 @@ impl Pending {
         serde_json::to_string(&request).expect("JSON-RPC requests always serialize") + "\n"
     }
 
-    /// Hands a response line to the call it answers. A line that answers no waiting call is
-    /// dropped.
-    fn resolve(&mut self, line: &str) {
+    /// Hands a response line to the call it answers, and drops a response to an id that no call
+    /// waits for. Returns false for a line that is not a response to a numeric request id: the
+    /// client cannot tell which call it answers, so the connection is closed and every waiting
+    /// call fails.
+    fn resolve(&mut self, line: &str) -> bool {
         let Ok(response) = serde_json::from_str::<Response>(line) else {
-            return;
+            return false;
         };
         let Some(RequestId::Number(id)) = response.id else {
-            return;
+            return false;
         };
         if let Some(reply) = self.replies.remove(&id) {
             reply.send(response).ok();
         }
+        true
     }
 }
 
@@ -479,6 +495,71 @@ mod tests {
         assert_eq!(request.method, INITIALIZE);
         assert_eq!(params.protocol_version, PROTOCOL_VERSION);
         assert_eq!(call.await.unwrap().unwrap(), result);
+    }
+
+    #[tokio::test]
+    async fn large_requests_and_responses_do_not_block_each_other() {
+        let (connection, endpoint) = connect();
+        let payload = "x".repeat(4 * 1024 * 1024);
+
+        let answers = tokio::time::timeout(
+            Duration::from_secs(10),
+            echo_two_large_calls(connection, endpoint, payload.clone()),
+        )
+        .await
+        .expect("the connection deadlocked");
+
+        assert_eq!(answers, (payload.clone(), payload));
+    }
+
+    /// Sends two large calls. The endpoint answers the first one before it reads the second, so
+    /// the client must read while it writes.
+    async fn echo_two_large_calls(
+        connection: Connection,
+        mut endpoint: FakeEndpoint,
+        payload: String,
+    ) -> (String, String) {
+        let other = connection.clone();
+        let second_payload = payload.clone();
+        let first = tokio::spawn(async move { connection.call::<String>("echo", payload).await });
+        let first_request = endpoint.next_request().await;
+        let second =
+            tokio::spawn(async move { other.call::<String>("echo", second_payload).await });
+        endpoint
+            .respond(&first_request, Ok(first_request.params.clone()))
+            .await;
+        let second_request = endpoint.next_request().await;
+        endpoint
+            .respond(&second_request, Ok(second_request.params.clone()))
+            .await;
+        (
+            first.await.unwrap().unwrap(),
+            second.await.unwrap().unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_line_that_is_not_a_response_fails_the_waiting_calls() {
+        let (connection, mut endpoint) = connect();
+
+        let call = tokio::spawn(async move { connection.call::<Value>("echo", ()).await });
+        endpoint.next_request().await;
+        endpoint.writer.write_all(b"not json\n").await.unwrap();
+
+        assert!(matches!(call.await.unwrap(), Err(CallError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn a_response_without_id_fails_the_waiting_calls() {
+        let (connection, mut endpoint) = connect();
+
+        let call = tokio::spawn(async move { connection.call::<Value>("echo", ()).await });
+        endpoint.next_request().await;
+        let response = Response::new(None, Err(ErrorObject::new(-32700, "parse error")));
+        let line = serde_json::to_string(&response).unwrap() + "\n";
+        endpoint.writer.write_all(line.as_bytes()).await.unwrap();
+
+        assert!(matches!(call.await.unwrap(), Err(CallError::Closed)));
     }
 
     #[test]

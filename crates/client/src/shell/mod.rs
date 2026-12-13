@@ -12,7 +12,9 @@ use gpui::{
 use hexe_shared::APP_NAME;
 use rustcn::prelude::*;
 
-use crate::rpc::Endpoint;
+use tokio::signal::unix::{SignalKind, signal};
+
+use crate::rpc::{Endpoint, Runtime};
 
 gpui::actions!(shell, [Quit]);
 
@@ -39,9 +41,10 @@ pub trait Module: Debug {
 }
 
 /// Opens the app window with `modules` on the rail and the status of `runner`. Closing the
-/// window quits the app.
+/// window, cmd-q / ctrl-q and SIGINT, SIGTERM or SIGHUP quit the app.
 pub fn open_window(modules: Vec<Box<dyn Module>>, runner: Entity<Endpoint>, cx: &mut App) {
     bind_keys(cx);
+    quit_on_termination_signal(cx);
     cx.open_window(window_options(cx), |_, cx| {
         cx.new(|cx| Shell::new(modules, runner, cx))
     })
@@ -53,6 +56,31 @@ pub fn open_window(modules: Vec<Box<dyn Module>>, runner: Entity<Endpoint>, cx: 
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
     cx.on_action(|_: &Quit, cx| cx.quit());
+}
+
+/// Quits the app when the process gets SIGINT, SIGTERM or SIGHUP, so the quit hooks run, for
+/// example when the user presses Ctrl-C in the terminal that runs the app.
+fn quit_on_termination_signal(cx: &mut App) {
+    let signalled = cx.global::<Runtime>().spawn(termination_signal());
+    cx.spawn(async move |cx| {
+        if let Ok(Ok(())) = signalled.await {
+            cx.update(|cx| cx.quit()).ok();
+        }
+    })
+    .detach();
+}
+
+/// Resolves when the process gets SIGINT, SIGTERM or SIGHUP. Runs on the [`Runtime`].
+async fn termination_signal() -> std::io::Result<()> {
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    tokio::select! {
+        _ = interrupt.recv() => {}
+        _ = terminate.recv() => {}
+        _ = hangup.recv() => {}
+    }
+    Ok(())
 }
 
 /// A window centered on the screen, titled with the app name.
