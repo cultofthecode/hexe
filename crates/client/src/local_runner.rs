@@ -21,8 +21,9 @@ const GROUP_AND_OTHER_BITS: u32 = 0o077;
 const LOG_EXTENSION: &str = "log";
 
 /// How long the app waits at quit for the runner it started to stop its agent sessions and exit,
-/// before it kills the runner. The runner's own worst case for stopping a session is 10 seconds.
-const STOP_GRACE: Duration = Duration::from_secs(10);
+/// before it kills the runner. Stopping a session takes the runner at most about 11 seconds (5 s
+/// for `claude` to exit after its stdin closes, 5 s after SIGTERM, then up to 1 s of reading).
+const STOP_GRACE: Duration = Duration::from_secs(15);
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// A runner process started by the client. It leads a process group of its own, so the signals
