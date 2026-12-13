@@ -87,6 +87,34 @@ The client is one window. A narrow **module rail** switches between modules. Eac
 - An agent always runs with the sign-in of the user who started it. Agent sign-ins and tokens never cross the wire.
 - Runner features start agents only through `agents/`.
 
+#### How the runner hosts Claude Code
+
+The runner starts the installed `claude` binary itself and speaks its stream-json protocol. This is the protocol the Claude Agent SDK uses. The adapter is a small Rust port of the SDK's transport, not a Node or Python sidecar.
+
+- **Why no sidecar.** The Agent SDK only starts `claude` and exchanges JSON lines with it. A sidecar adds a second runtime to install, a second process to supervise and a second protocol, and it gives nothing the binary does not already offer.
+- **Start.** The runner runs `claude --print --verbose --input-format stream-json --output-format stream-json --permission-prompt-tool stdio` in the project directory, with stdin and stdout piped and the user's environment unchanged. It then sends an `initialize` control request, followed by one `user` message per prompt. The session stays open between turns.
+- **Read.** Each stdout line is one JSON message. The adapter maps it to shared session events. Permission prompts arrive as `control_request` messages with the subtype `can_use_tool`. The runner answers each one with a `control_response` (`allow` or `deny`).
+- **Stop.** To stop a turn, the runner sends an `interrupt` control request. `claude` ends the turn with a `result` and waits for the next prompt. To stop the session, the runner closes stdin. `claude` then aborts pending permission prompts and exits. If it has not exited after a few seconds, the runner kills it. The child uses `kill_on_drop`, so a dropped session never leaves a process behind. All of this is async `tokio` I/O.
+- **Sign-in.** Hexe never reads, stores or forwards Claude credentials. `claude` uses the user's own sign-in: a Claude subscription, an API key or a cloud provider. Anthropic's legal and compliance page for Claude Code allows a user to sign in to the unmodified Claude Code binary with their own subscription. It forbids apps that offer claude.ai login themselves, handle Claude tokens, or pay for or resell usage on behalf of their users. Hexe does none of these. For the same reason, the runner never modifies the binary and never removes any of its sign-in methods.
+
+#### Shared session events
+
+Every adapter maps its agent's output to these events. Each event also carries the agent's raw message.
+
+| Event | Meaning | Claude Code source |
+|-------|---------|--------------------|
+| `started` | The session is ready. It has an agent session id and a model. | `system` with the subtype `init` |
+| `message` | Text from the agent. | `text` block in an `assistant` message |
+| `tool_call` | The agent calls a tool. It has an id, a name and the input. | `tool_use` block in an `assistant` message |
+| `tool_result` | A tool call ended. It has the call id and shows if the call failed. | `tool_result` block in a `user` message |
+| `permission_request` | The agent asks to use a tool. The runner must answer. | `control_request` with the subtype `can_use_tool` |
+| `usage` | Tokens and cost of the turn. | `usage` and `total_cost_usd` in `result` |
+| `done` | The turn ended, with or without an error. | `result` |
+
+Other messages (hook output, rate limits, state changes) keep only the raw message. Codex fits the same set: its agent messages, command and file-change items, approval requests and turn completion map to `message`, `tool_call`, `tool_result`, `permission_request`, `usage` and `done`.
+
+`crates/server/examples/claude_proof.rs` is a throwaway proof of this design. It starts `claude`, prints the shared events, allows permission requests and stops the session.
+
 ### Keep the future open
 
 Later modules may run as services, on a server or locally, and call the runner. Nothing for them is built now. These rules keep that path open:
