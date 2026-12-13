@@ -22,7 +22,12 @@ fn main() {
             let runner = rpc::Endpoint::local_runner(settings::keep_runner_running(cx), cx);
             follow_keep_runner_running(runner.clone(), cx);
             tell_runner_on_quit(cx);
-            shell::open_window(modules::all(), settings::rail_button(cx), runner, cx);
+            shell::open_window(
+                modules::all(&runner, cx),
+                settings::rail_button(cx),
+                runner,
+                cx,
+            );
             cx.activate(true);
         });
 }

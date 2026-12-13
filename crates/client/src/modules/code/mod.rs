@@ -1,14 +1,32 @@
-//! Hexe Code: work with coding agents on a project. Its sidebar and main pane stay empty until
-//! its first features arrive.
+//! Hexe Code: work with coding agents on a project. Its sidebar lists the sessions, and its main
+//! pane starts a new one.
 
-use gpui::{AnyElement, App, IntoElement, SharedString, Window, prelude::*};
+mod features;
+
+use gpui::{AnyElement, App, Entity, IntoElement, SharedString, Window};
 use rustcn::prelude::*;
 
+use crate::rpc::Endpoint;
 use crate::shell::Module;
+use features::sessions::{self, NewSessionView, SessionListView};
 
 /// The root of Hexe Code.
 #[derive(Debug)]
-pub struct CodeModule;
+pub struct CodeModule {
+    session_list: Entity<SessionListView>,
+    new_session: Entity<NewSessionView>,
+}
+
+impl CodeModule {
+    /// Hexe Code with its features, which reach the runner through `runner`.
+    pub fn new(runner: Entity<Endpoint>, cx: &mut App) -> Self {
+        let (session_list, new_session) = sessions::views(runner, cx);
+        Self {
+            session_list,
+            new_session,
+        }
+    }
+}
 
 impl Module for CodeModule {
     fn name(&self) -> SharedString {
@@ -20,22 +38,10 @@ impl Module for CodeModule {
     }
 
     fn sidebar(&self, _: &mut Window, _: &mut App) -> AnyElement {
-        SidebarContent::new().into_any_element()
+        self.session_list.clone().into_any_element()
     }
 
     fn main_pane(&self, _: &mut Window, _: &mut App) -> AnyElement {
-        Empty::new()
-            .size_full()
-            .child(
-                EmptyHeader::new()
-                    .child(
-                        EmptyMedia::new()
-                            .variant(EmptyMediaVariant::Icon)
-                            .child(Icon::new(IconName::SquareTerminal)),
-                    )
-                    .child(EmptyTitle::new().child("No sessions yet"))
-                    .child(EmptyDescription::new().child("Your agent sessions will show here.")),
-            )
-            .into_any_element()
+        self.new_session.clone().into_any_element()
     }
 }

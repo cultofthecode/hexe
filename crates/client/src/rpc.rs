@@ -133,7 +133,6 @@ impl Endpoint {
     }
 
     /// The open connection, for the slices that call the endpoint.
-    #[expect(dead_code, reason = "the first slice that calls the runner uses it")]
     pub fn connection(&self) -> Option<&Connection> {
         self.connection.as_ref()
     }

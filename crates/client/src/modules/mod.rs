@@ -3,9 +3,13 @@
 
 mod code;
 
+use gpui::{App, Entity};
+
+use crate::rpc::Endpoint;
 use crate::shell::Module;
 
-/// Every module, in the order of the rail.
-pub fn all() -> Vec<Box<dyn Module>> {
-    vec![Box::new(code::CodeModule)]
+/// Every module, in the order of the rail. Their features reach the local runner through
+/// `runner`.
+pub fn all(runner: &Entity<Endpoint>, cx: &mut App) -> Vec<Box<dyn Module>> {
+    vec![Box::new(code::CodeModule::new(runner.clone(), cx))]
 }
