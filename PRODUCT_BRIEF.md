@@ -10,15 +10,15 @@ Hexe is a complete agentic development environment (ADE) for the desktop. It cov
 
 | Module | What it does | Status |
 |--------|--------------|--------|
-| **Hexe Factory** | The software factory: workers, automations, gates and scorers, configured on the server. A worker is an agent set up in the factory: its role, its model and its instructions. See Open questions. | First goal |
-| **Hexe Code** | Work with coding agents on a project: start them, watch them, steer them. | Next |
+| **Hexe Code** | Work with coding agents on a project: start them, watch them, steer them. | First goal |
+| **Hexe Factory** | The software factory: workers, automations, gates and scorers. A worker is an agent set up in the factory: its role, its model and its instructions. See Open questions. | Next |
 | **Hexe Boards** | Plan the work: boards, tasks and users, in the style of Jira. Hexe serves the boards itself. | Planned |
 | **Hexe Flow** | Automations built on agents, in the style of n8n but made for Hexe. | Planned |
 | **Hexe Review** | Code review of your own and your agents' changes, and of other people's code, such as their pull requests. | Planned |
 
 More modules can join later. See [ARCHITECTURE.md](ARCHITECTURE.md) for how modules are built.
 
-Next to the modules, **Hexe CLI** (`hexe`) gives access to every module from a terminal. See section 5.
+Under the modules, **Hexe Runner** runs the agents and hosts the modules on the user's machine. See section 5.
 
 ## 2. Who it is for
 
@@ -29,49 +29,42 @@ Solo developers and small teams.
 The value of the suite is in the links between the modules:
 
 - **Boards and Code.** A task can say which agent may pick it up. Agents in Hexe Code pick tasks from a board, also automatically.
-- **Flow and everything.** A flow starts on a trigger and acts on the other modules. Triggers include pull request events, a schedule and a received email. The full list of triggers and actions is designed when work on Hexe Flow starts. **Open:** a software factory on the server can replace or reshape Hexe Flow. See Open questions.
+- **Flow and everything.** A flow starts on a trigger and acts on the other modules. Triggers include pull request events, a schedule and a received email. The full list of triggers and actions is designed when work on Hexe Flow starts. **Open:** Hexe Factory can replace or reshape Hexe Flow. See Open questions.
 - **Review and the rest.** Review takes changes from Hexe Code sessions and from other people's pull requests. **Open:** how a review links to its task in Boards.
 
 ## 4. Agents
 
 - **First: Claude Code**, through the Claude Agent SDK, so users can work with their Claude subscription. The SDK runs the unmodified Claude Code binary. Hexe does not imitate or replace Claude Code.
 - **Next: Codex.**
-- Hexe Code is built so that more agents can be added later.
+- Hexe Runner has one adapter per agent, so more agents can be added later.
+- An agent always uses the sign-in of the user who started it. Hexe never sends agent sign-ins or subscription tokens anywhere.
 
-## 5. Hexe CLI
+## 5. Hexe Runner
 
-Hexe CLI (`hexe`) is a command-line client for Hexe servers. It is not a module. It is a second client next to the desktop app.
+Hexe Runner (`hexe-runner`) is the process that does the work. It is not a module. It runs the agents on the machine where the agent CLIs are installed and signed in, and it hosts the modules: Hexe Code first, then Hexe Factory.
 
-- **Made for agents.** Agents act on Hexe through Hexe CLI instead of an MCP server. A command has fixed arguments, a fixed output and a fixed exit code, so its result is predictable. People can use it too.
-- **Covers the modules.** For example, an agent can create, move and assign tasks in Hexe Boards, and leave comments or approve changes in Hexe Review. Every action an agent needs in a module has a command.
-- **Servers.** Hexe CLI works with servers the way `gh` works with hosts:
-  - `hexe server add <name> <url>` saves a server. The local server is always saved as `local`.
-  - `hexe server use <name>` sets the default server. Commands use it when no server is given.
-  - `hexe server list` shows the saved servers and the default one.
-  - `--server <name>` on any command uses another server for that command only.
-- **Output.** Text for people by default. `--json` prints the result as JSON for agents.
-- **Open:** whether `hexe` starts a local server when none is running, as the desktop app does.
-- **Open:** how Hexe CLI signs in to a remote server. It follows the Boards sign-in.
+- **Ships with the app.** The desktop app starts the local runner when none is running. A setting, **Keep Hexe Runner running after the app closes**, keeps it running in the background. Off by default: the runner stops when the app closes.
+- **Local only, for now.** The app talks to the runner over a local socket that only the user's account can open. The runner does not listen on a network port.
+- **Users.** A runner belongs to one person, or it serves several users who sign in. Every user's agents use that user's own sign-in. The local runner serves the signed-in user of the computer.
+- **Remote runners later.** The same runner can later run on another machine, such as a build box, a VM or a teammate's laptop. The Remote Runners project covers this.
 
 ## 6. Product shape
 
-- **One desktop app and one CLI.** In the app, a narrow rail switches between the modules. Each module has its own sidebar and main pane.
-- **Local first.** The app starts a Hexe server on the user's machine when none is running. Hexe Code runs there, next to the user's files and processes.
-- **Shared when needed.** A board can live on the local server or on a remote Hexe server shared by a team. The client can connect to several servers at once.
-- **Users and access.** The Boards server stores users and handles sign-in and access. Details come later.
+- **One desktop app.** A narrow rail switches between the modules. Each module has its own sidebar and main pane.
+- **Local first.** Hexe Runner runs on the user's machine, next to the user's files and processes.
+- **Shared when needed.** Later, a board or a factory can be shared by a team. **Open:** how. See Open questions.
 - **Platforms.** macOS, Linux and Windows.
 - **Built with** Rust and GPUI.
 - **License.** Apache-2.0, for now.
 
 ## 7. Roadmap
 
-Modules come in this order: **Hexe Factory**, then **Hexe Code**, then **Hexe Boards**. Each module is built server first, then client.
+Modules come in this order: **Hexe Code**, then **Hexe Factory**, then **Hexe Boards**.
 
-1. **First goal.** Hexe Factory. **Open:** its first milestone and scope.
-2. **Next.** Hexe Code: start one Claude Code session on a local project and see its output live, then a simple, usable Hexe Code.
+1. **First goal.** Hexe Runner and Hexe Code: start one Claude Code session on a local project and see its output live, then a simple, usable Hexe Code.
+2. **Next.** Hexe Factory. **Open:** its first milestone and scope.
 3. **Then.** Hexe Boards.
-4. **Later.** Codex support, Hexe Flow and Hexe Review. **Open:** order and scope, and whether Hexe Factory replaces Hexe Flow.
-5. **Hexe CLI** grows with the modules. A module ships with the commands agents need to use it.
+4. **Later.** Codex support, Hexe Flow, Hexe Review, Hexe CLI and remote runners. **Open:** order and scope, and whether Hexe Factory replaces Hexe Flow.
 
 ## 8. Non-goals
 
@@ -80,7 +73,8 @@ Modules come in this order: **Hexe Factory**, then **Hexe Code**, then **Hexe Bo
 ## 9. Open questions
 
 1. **Business model.** Not decided yet. A shared server for teams can support paid subscriptions.
-2. **Software factory.** The Hexe server holds the configuration of a software factory: agents, automations, gates that wait for a person, and scorers that grade the results. Every client edits it: the desktop app and Hexe CLI. The server is the center of Hexe, and the clients connect to it. This can replace Hexe Flow or change it into the module that edits and runs the factory. To validate the idea, build one flow end to end: a task in Hexe Boards, a Hexe Code agent implements it, a gate in Hexe Review approves it.
+2. **Software factory.** Hexe holds the configuration of a software factory: agents, automations, gates that wait for a person, and scorers that grade the results. Hexe Runner hosts it, next to Hexe Code. This can replace Hexe Flow or change it into the module that edits and runs the factory. To validate the idea, build one flow end to end: a task in Hexe Boards, a Hexe Code agent implements it, a gate in Hexe Review approves it.
 3. **Open Factory Spec.** The [Open Factory Spec](https://www.warp.dev/open-source/open-factory-spec) (OFS) describes a software factory as files in a repository. It is at version 0.1 and Warp maintains it. **Decided:** Hexe has its own factory model. It keeps the ideas of OFS and reuses the solutions OFS has for the hard parts, but it does not follow the OFS format. **Open:** whether Hexe imports or exports OFS files.
-4. **Where agents run for a team.** Today Hexe Code runs agents on the user's machine. A factory on a team server needs a place to run agents for the whole team: the server, remote machines or the machines of the team members. Decide this before the team features.
-5. **Claude subscriptions on a shared server.** Check the current Anthropic terms for products built on the Claude Agent SDK. They can require API keys instead of a Claude subscription, mainly when one server runs agents for more than one person. The answer can change section 4.
+4. **Sharing with a team.** **Decided:** agents run in Hexe Runners, on the machines where they are installed and signed in. **Open:** what holds shared data such as boards and a team's factory. Options include a server per module, several servers, or one shared server. Decide this before the team features.
+5. **Claude subscriptions.** Check the current Anthropic terms for products built on the Claude Agent SDK. They can require API keys instead of a Claude subscription, mainly when one runner runs agents for more than one person. Hexe Runner keeps one sign-in per user, but the terms still decide what is allowed. The answer can change section 4.
+6. **Hexe CLI.** A command-line client made for agents, with fixed arguments, a fixed output and fixed exit codes. It is postponed until the modules need it. **Open:** when it comes back and what it covers first.
