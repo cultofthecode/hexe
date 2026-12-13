@@ -35,6 +35,28 @@ const CLI_ARGS: [&str; 6] = [
     "--permission-prompt-tool=stdio",
 ];
 
+/// The entrypoint Claude Code reports for Hexe sessions, as T3 Code reports `t3-code`.
+const ENTRYPOINT: &str = "hexe";
+
+/// Variables a parent Claude session sets. They must not leak into the child,
+/// for example when Hexe itself is started from Claude Code. T3 Code's list,
+/// plus `CLAUDE_CODE_SSE_PORT` as other ports remove it.
+const HOST_SESSION_VARIABLES: [&str; 13] = [
+    "CLAUDECODE",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_HOST_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_DESKTOP_APP_VERSION",
+    "CLAUDE_CODE_SSE_PORT",
+    "CLAUDE_EFFORT",
+    "CLAUDE_PID",
+    "CLAUDE_AGENT_SDK_VERSION",
+];
+
 /// How the app names itself to Claude Code, as the SDK's `client_app` option does.
 const CLIENT_APP: &str = concat!("hexe/", env!("CARGO_PKG_VERSION"));
 
@@ -189,13 +211,17 @@ fn install_locations(home: &Path) -> Vec<PathBuf> {
 }
 
 /// Starts `claude` with the SDK flags and the user's own environment and
-/// sign-in, adjusted the way both SDKs adjust it.
+/// sign-in, without the variables of a parent Claude session and with Hexe
+/// as the entrypoint, as T3 Code does.
 fn spawn_claude(cli: &Path, dir: &str) -> io::Result<Child> {
     let mut command = Command::new(cli);
+    HOST_SESSION_VARIABLES.iter().for_each(|key| {
+        command.env_remove(key);
+    });
     command
         .args(CLI_ARGS)
         .current_dir(dir)
-        .env_remove("CLAUDECODE")
+        .env("CLAUDE_CODE_ENTRYPOINT", ENTRYPOINT)
         .env("PWD", dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
