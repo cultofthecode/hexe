@@ -1,4 +1,4 @@
-use hexe_shared::APP_NAME;
+use hexe_shared::RUNNER_NAME;
 use hexe_shared::jsonrpc::{
     ErrorObject, INVALID_PARAMS, METHOD_NOT_FOUND, PARSE_ERROR, Request, Response,
 };
@@ -33,7 +33,7 @@ fn initialize(params: Value) -> Result<Value, ErrorObject> {
     ensure_supported_version(params.protocol_version)?;
     let result = InitializeResult {
         protocol_version: PROTOCOL_VERSION,
-        server_name: format!("{APP_NAME} server"),
+        server_name: RUNNER_NAME.to_string(),
     };
     Ok(serde_json::to_value(result).expect("InitializeResult always serializes"))
 }
@@ -44,6 +44,6 @@ fn ensure_supported_version(version: u32) -> Result<(), ErrorObject> {
     }
     Err(ErrorObject::new(
         UNSUPPORTED_PROTOCOL_VERSION,
-        format!("unsupported protocol version {version}, server speaks {PROTOCOL_VERSION}"),
+        format!("unsupported protocol version {version}, runner speaks {PROTOCOL_VERSION}"),
     ))
 }

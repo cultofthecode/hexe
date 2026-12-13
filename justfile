@@ -2,14 +2,14 @@
 default:
     @just --list
 
-# Run the server
-server *args:
-    cargo run -p hexe-server -- {{args}}
+# Run Hexe Runner on the local socket
+runner:
+    cargo run -p hexe-runner
 
-# Run the client; without a URL it starts a local server if none is running
-client *args:
-    cargo build -p hexe-server
-    cargo run -p hexe-client -- {{args}}
+# Run the client; it starts Hexe Runner if none is running
+client:
+    cargo build -p hexe-runner
+    cargo run -p hexe-client
 
 # Format all code
 fmt:
