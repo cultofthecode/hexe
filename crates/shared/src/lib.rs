@@ -2,7 +2,7 @@ pub mod jsonrpc;
 pub mod protocol;
 
 /// Name of the application, shared between client and runner.
-pub const APP_NAME: &str = "Hexe Code";
+pub const APP_NAME: &str = "Hexe";
 
 /// Name of the process that runs agents.
 pub const RUNNER_NAME: &str = "Hexe Runner";

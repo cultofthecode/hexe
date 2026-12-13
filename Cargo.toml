@@ -6,7 +6,7 @@ members = ["crates/client", "crates/runner", "crates/shared"]
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Hexe Code - an Agentic Development Environment written in Rust"
+description = "Hexe - an Agentic Development Environment written in Rust"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -21,8 +21,10 @@ codegen-units = 1
 strip = true
 
 [workspace.dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 hexe-shared = { path = "crates/shared" }
 nix = { version = "0.32", default-features = false, features = ["signal"] }
 serde = { version = "1", features = ["derive"] }
+rustcn = { version = "0.3.0", default-features = false }
 serde_json = "1"
 tokio = { version = "1.54", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }

@@ -1,4 +1,4 @@
-# Hexe Code
+# Hexe
 
 An Agentic Development Environment written in Rust.
 
@@ -6,7 +6,7 @@ An Agentic Development Environment written in Rust.
 
 | Crate | Path | Description |
 |-------|------|-------------|
-| `hexe-client` | `crates/client` | Client application |
+| `hexe-client` | `crates/client` | The desktop app |
 | `hexe-runner` | `crates/runner` | Hexe Runner, the process that runs agents |
 | `hexe-shared` | `crates/shared` | Code shared by client and runner |
 
@@ -20,7 +20,7 @@ Common tasks are defined in the `justfile` ([just](https://github.com/casey/just
 
 ```sh
 just runner   # run Hexe Runner
-just client   # run the client (starts Hexe Runner if none is running)
+just client   # run the desktop app (starts Hexe Runner if none is running)
 just fmt      # format code
 just lint     # clippy, warnings as errors
 just test     # run tests

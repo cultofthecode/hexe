@@ -1,0 +1,513 @@
+//! Connections to endpoints; today only the local runner.
+//!
+//! All runner I/O runs on one tokio runtime on a thread of its own, the [`Runtime`]. GPUI code
+//! never polls tokio I/O. It awaits runtime-agnostic channels in `cx.spawn`, updates an entity
+//! and calls `cx.notify()`.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::{fmt, io, thread};
+
+use gpui::{App, AppContext, Entity, Global, SharedString};
+use hexe_shared::jsonrpc::{ErrorObject, Request, RequestId, Response};
+use hexe_shared::protocol::{INITIALIZE, InitializeParams, InitializeResult, PROTOCOL_VERSION};
+use hexe_shared::{APP_NAME, RUNNER_NAME};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::runtime::{Builder, Handle};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::local_runner::{self, LocalRunner};
+
+/// The tokio runtime that does the runner I/O of the whole app, on a thread of its own. It is a
+/// GPUI global, installed by [`init`], and it stops when it is dropped.
+#[derive(Debug)]
+pub struct Runtime {
+    handle: Handle,
+    _shutdown: oneshot::Sender<()>,
+}
+
+impl Global for Runtime {}
+
+/// Starts the [`Runtime`] and installs it as a GPUI global.
+pub fn init(cx: &mut App) {
+    let runtime = Runtime::start().expect("cannot start the runtime for runner I/O");
+    cx.set_global(runtime);
+}
+
+impl Runtime {
+    /// Starts a single-threaded tokio runtime on a new thread. The thread ends when the
+    /// returned value is dropped.
+    fn start() -> io::Result<Self> {
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        let handle = runtime.handle().clone();
+        let (shutdown, stopped) = oneshot::channel::<()>();
+        thread::Builder::new()
+            .name("hexe-rpc".into())
+            .spawn(move || runtime.block_on(stopped).ok())?;
+        Ok(Self {
+            handle,
+            _shutdown: shutdown,
+        })
+    }
+
+    /// Runs `future` on the runtime. The returned channel delivers its output and can be awaited
+    /// on any executor, such as GPUI's.
+    pub fn spawn<F>(&self, future: F) -> oneshot::Receiver<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let (sender, receiver) = oneshot::channel();
+        self.handle
+            .spawn(async move { sender.send(future.await).ok() });
+        receiver
+    }
+}
+
+/// Where the connection to an endpoint stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndpointStatus {
+    /// The client is starting or reaching the endpoint.
+    Connecting,
+    /// The endpoint accepted the `initialize` handshake.
+    Connected,
+    /// The endpoint cannot be reached, or it closed the connection. Holds the reason.
+    Failed(SharedString),
+}
+
+/// One endpoint the client talks to, held in an [`Entity`] so views can observe its status.
+#[derive(Debug)]
+pub struct Endpoint {
+    name: SharedString,
+    status: EndpointStatus,
+    connection: Option<Connection>,
+}
+
+/// What connecting to the local runner gives: the connection, and the runner process when the
+/// client started it.
+#[derive(Debug)]
+struct LocalRunnerLink {
+    connection: Connection,
+    started: Option<LocalRunner>,
+}
+
+impl Endpoint {
+    /// The local runner. Starts it when none is running and connects to it in the background. A
+    /// runner the client started is stopped when the app quits.
+    pub fn local_runner(cx: &mut App) -> Entity<Self> {
+        let endpoint = cx.new(|_| Self::connecting(RUNNER_NAME));
+        let connecting = cx.global::<Runtime>().spawn(connect_local_runner());
+        let target = endpoint.clone();
+        cx.spawn(async move |cx| {
+            let outcome = connecting.await.unwrap_or_else(|_| Err(runtime_stopped()));
+            cx.update(|cx| apply_local_runner(outcome, target, cx)).ok();
+        })
+        .detach();
+        endpoint
+    }
+
+    /// The name of the endpoint, as shown to the user.
+    pub fn name(&self) -> &SharedString {
+        &self.name
+    }
+
+    /// Where the connection stands.
+    pub fn status(&self) -> &EndpointStatus {
+        &self.status
+    }
+
+    /// The open connection, for the slices that call the endpoint.
+    #[expect(dead_code, reason = "the first slice that calls the runner uses it")]
+    pub fn connection(&self) -> Option<&Connection> {
+        self.connection.as_ref()
+    }
+
+    /// A new endpoint that is not connected yet.
+    fn connecting(name: impl Into<SharedString>) -> Self {
+        Self {
+            name: name.into(),
+            status: EndpointStatus::Connecting,
+            connection: None,
+        }
+    }
+
+    /// Records the connection the endpoint accepted.
+    fn connected(&mut self, connection: Connection) {
+        self.status = EndpointStatus::Connected;
+        self.connection = Some(connection);
+    }
+
+    /// Records why the endpoint cannot be used and drops its connection.
+    fn failed(&mut self, reason: impl Into<SharedString>) {
+        self.status = EndpointStatus::Failed(reason.into());
+        self.connection = None;
+    }
+}
+
+/// Starts the local runner if needed, connects to it and performs the handshake. Runs on the
+/// [`Runtime`]. A runner it started is stopped again if a later step fails.
+async fn connect_local_runner() -> io::Result<LocalRunnerLink> {
+    let socket = local_runner::socket_path()?;
+    let started = local_runner::ensure_running(&socket).await?;
+    let connection = Connection::open(local_runner::connect(&socket).await?);
+    connection.initialize().await.map_err(io::Error::other)?;
+    Ok(LocalRunnerLink {
+        connection,
+        started,
+    })
+}
+
+/// Shows the outcome of connecting to the local runner on `endpoint`.
+fn apply_local_runner(
+    outcome: io::Result<LocalRunnerLink>,
+    endpoint: Entity<Endpoint>,
+    cx: &mut App,
+) {
+    let link = match outcome {
+        Ok(link) => link,
+        Err(error) => {
+            return update_endpoint(&endpoint, cx, |endpoint| endpoint.failed(error.to_string()));
+        }
+    };
+    if let Some(runner) = link.started {
+        local_runner::stop_on_quit(runner, cx);
+    }
+    watch_for_close(endpoint.clone(), link.connection.clone(), cx);
+    update_endpoint(&endpoint, cx, |endpoint| {
+        endpoint.connected(link.connection)
+    });
+}
+
+/// Marks `endpoint` as failed when the endpoint closes `connection`.
+fn watch_for_close(endpoint: Entity<Endpoint>, connection: Connection, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        connection.closed().await;
+        endpoint
+            .update(cx, |endpoint, cx| {
+                endpoint.failed(format!("{} closed the connection", endpoint.name));
+                cx.notify();
+            })
+            .ok();
+    })
+    .detach();
+}
+
+/// Changes `endpoint` and tells its observers.
+fn update_endpoint(endpoint: &Entity<Endpoint>, cx: &mut App, change: impl FnOnce(&mut Endpoint)) {
+    endpoint.update(cx, |endpoint, cx| {
+        change(endpoint);
+        cx.notify();
+    });
+}
+
+/// The error for a task whose runtime stopped before it finished.
+fn runtime_stopped() -> io::Error {
+    io::Error::other("the runtime for runner I/O stopped")
+}
+
+/// A connection to one endpoint. Clones share the connection. Its I/O runs on the [`Runtime`].
+/// Its methods only use runtime-agnostic channels, so they can be awaited on any executor.
+#[derive(Debug, Clone)]
+pub struct Connection {
+    calls: mpsc::UnboundedSender<Call>,
+}
+
+/// A request on its way to the endpoint, with the channel for its response.
+#[derive(Debug)]
+struct Call {
+    method: String,
+    params: Value,
+    reply: oneshot::Sender<Response>,
+}
+
+/// Why a call to an endpoint failed.
+#[derive(Debug)]
+pub enum CallError {
+    /// The connection closed before the response arrived.
+    Closed,
+    /// The params cannot be written as JSON.
+    Encode(serde_json::Error),
+    /// The result does not have the expected shape.
+    Decode(serde_json::Error),
+    /// The endpoint answered with an error.
+    Rpc(ErrorObject),
+}
+
+impl fmt::Display for CallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Closed => write!(f, "the connection closed before the response arrived"),
+            Self::Encode(error) => write!(f, "cannot encode the params: {error}"),
+            Self::Decode(error) => write!(f, "unexpected result: {error}"),
+            Self::Rpc(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for CallError {}
+
+impl Connection {
+    /// Starts the I/O of a connection over `stream`. Must be called on the [`Runtime`].
+    pub fn open(stream: UnixStream) -> Self {
+        let (calls, receiver) = mpsc::unbounded_channel();
+        tokio::spawn(run(stream, receiver));
+        Self { calls }
+    }
+
+    /// Sends the request `method` with `params` and waits for its result.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the connection is closed, when the endpoint answers with an error, or when the
+    /// params or the result do not match their types.
+    pub async fn call<R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<R, CallError> {
+        let params = serde_json::to_value(params).map_err(CallError::Encode)?;
+        let (reply, response) = oneshot::channel();
+        let call = Call {
+            method: method.to_owned(),
+            params,
+            reply,
+        };
+        self.calls.send(call).map_err(|_| CallError::Closed)?;
+        let response = response.await.map_err(|_| CallError::Closed)?;
+        let result = response.into_result().map_err(CallError::Rpc)?;
+        serde_json::from_value(result).map_err(CallError::Decode)
+    }
+
+    /// Performs the protocol handshake.
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`Connection::call`], for example when the endpoint speaks another protocol
+    /// version.
+    pub async fn initialize(&self) -> Result<InitializeResult, CallError> {
+        let params = InitializeParams {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: format!("{APP_NAME} client"),
+        };
+        self.call(INITIALIZE, params).await
+    }
+
+    /// Resolves when the connection has closed.
+    pub async fn closed(&self) {
+        self.calls.closed().await
+    }
+}
+
+/// Writes each call as one line and hands each response line to its caller, until the endpoint
+/// closes the connection or every [`Connection`] is dropped.
+async fn run(stream: UnixStream, mut calls: mpsc::UnboundedReceiver<Call>) {
+    let (reader, mut writer) = stream.into_split();
+    let mut lines = BufReader::new(reader).lines();
+    let mut pending = Pending::default();
+    loop {
+        tokio::select! {
+            call = calls.recv() => {
+                let Some(call) = call else { break };
+                let line = pending.register(call);
+                if writer.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+            line = lines.next_line() => {
+                let Ok(Some(line)) = line else { break };
+                pending.resolve(&line);
+            }
+        }
+    }
+}
+
+/// The calls that wait for their response, by request id.
+#[derive(Debug, Default)]
+struct Pending {
+    last_id: i64,
+    replies: HashMap<i64, oneshot::Sender<Response>>,
+}
+
+impl Pending {
+    /// Gives `call` the next request id, keeps its reply channel and returns the request line.
+    fn register(&mut self, call: Call) -> String {
+        self.last_id += 1;
+        self.replies.insert(self.last_id, call.reply);
+        let request = Request::new(RequestId::Number(self.last_id), call.method, call.params);
+        serde_json::to_string(&request).expect("JSON-RPC requests always serialize") + "\n"
+    }
+
+    /// Hands a response line to the call it answers. A line that answers no waiting call is
+    /// dropped.
+    fn resolve(&mut self, line: &str) {
+        let Ok(response) = serde_json::from_str::<Response>(line) else {
+            return;
+        };
+        let Some(RequestId::Number(id)) = response.id else {
+            return;
+        };
+        if let Some(reply) = self.replies.remove(&id) {
+            reply.send(response).ok();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hexe_shared::jsonrpc::METHOD_NOT_FOUND;
+    use serde_json::json;
+    use tokio::io::Lines;
+    use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+
+    use super::*;
+
+    /// The endpoint side of a connection: reads requests and writes responses.
+    struct FakeEndpoint {
+        lines: Lines<BufReader<OwnedReadHalf>>,
+        writer: OwnedWriteHalf,
+    }
+
+    impl FakeEndpoint {
+        async fn next_request(&mut self) -> Request {
+            let line = self.lines.next_line().await.unwrap().unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+
+        async fn respond(&mut self, request: &Request, result: Result<Value, ErrorObject>) {
+            let response = Response::new(Some(request.id.clone()), result);
+            let line = serde_json::to_string(&response).unwrap() + "\n";
+            self.writer.write_all(line.as_bytes()).await.unwrap();
+        }
+    }
+
+    fn connect() -> (Connection, FakeEndpoint) {
+        let (client, endpoint) = UnixStream::pair().unwrap();
+        let (reader, writer) = endpoint.into_split();
+        let endpoint = FakeEndpoint {
+            lines: BufReader::new(reader).lines(),
+            writer,
+        };
+        (Connection::open(client), endpoint)
+    }
+
+    #[tokio::test]
+    async fn call_returns_the_result_of_its_response() {
+        let (connection, mut endpoint) = connect();
+
+        let call =
+            tokio::spawn(async move { connection.call::<String>("echo", json!("hi")).await });
+        let request = endpoint.next_request().await;
+        endpoint.respond(&request, Ok(request.params.clone())).await;
+
+        assert_eq!(request.method, "echo");
+        assert_eq!(call.await.unwrap().unwrap(), "hi");
+    }
+
+    #[tokio::test]
+    async fn responses_out_of_order_reach_their_callers() {
+        let (connection, mut endpoint) = connect();
+        let other = connection.clone();
+
+        let first = tokio::spawn(async move { connection.call::<String>("echo", "first").await });
+        let first_request = endpoint.next_request().await;
+        let second = tokio::spawn(async move { other.call::<String>("echo", "second").await });
+        let second_request = endpoint.next_request().await;
+        endpoint
+            .respond(&second_request, Ok(second_request.params.clone()))
+            .await;
+        endpoint
+            .respond(&first_request, Ok(first_request.params.clone()))
+            .await;
+
+        assert_eq!(first.await.unwrap().unwrap(), "first");
+        assert_eq!(second.await.unwrap().unwrap(), "second");
+    }
+
+    #[tokio::test]
+    async fn call_returns_the_error_the_endpoint_answers() {
+        let (connection, mut endpoint) = connect();
+
+        let call = tokio::spawn(async move { connection.call::<Value>("nope", ()).await });
+        let request = endpoint.next_request().await;
+        endpoint
+            .respond(&request, Err(ErrorObject::new(METHOD_NOT_FOUND, "unknown")))
+            .await;
+
+        let error = call.await.unwrap().unwrap_err();
+        assert!(matches!(error, CallError::Rpc(error) if error.code == METHOD_NOT_FOUND));
+    }
+
+    #[tokio::test]
+    async fn call_fails_when_the_endpoint_closes_the_connection() {
+        let (connection, mut endpoint) = connect();
+
+        let call = tokio::spawn(async move { connection.call::<Value>("echo", ()).await });
+        endpoint.next_request().await;
+        drop(endpoint);
+
+        assert!(matches!(call.await.unwrap(), Err(CallError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn closed_resolves_when_the_endpoint_closes_the_connection() {
+        let (connection, endpoint) = connect();
+
+        drop(endpoint);
+
+        connection.closed().await;
+    }
+
+    #[tokio::test]
+    async fn initialize_sends_the_protocol_version() {
+        let (connection, mut endpoint) = connect();
+
+        let call = tokio::spawn(async move { connection.initialize().await });
+        let request = endpoint.next_request().await;
+        let result = InitializeResult {
+            protocol_version: PROTOCOL_VERSION,
+            server_name: RUNNER_NAME.to_owned(),
+        };
+        endpoint
+            .respond(&request, Ok(serde_json::to_value(&result).unwrap()))
+            .await;
+
+        let params: InitializeParams = serde_json::from_value(request.params).unwrap();
+        assert_eq!(request.method, INITIALIZE);
+        assert_eq!(params.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(call.await.unwrap().unwrap(), result);
+    }
+
+    #[test]
+    fn runtime_runs_futures_on_its_own_thread() {
+        let runtime = Runtime::start().unwrap();
+        let caller = thread::current().id();
+
+        let output = runtime.spawn(async { thread::current().id() });
+
+        assert_ne!(output.blocking_recv().unwrap(), caller);
+    }
+
+    #[test]
+    fn failed_endpoint_drops_its_connection() {
+        let runtime = Runtime::start().unwrap();
+        let (client, _endpoint) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection = runtime
+            .spawn(async move {
+                client.set_nonblocking(true).unwrap();
+                Connection::open(UnixStream::from_std(client).unwrap())
+            })
+            .blocking_recv()
+            .unwrap();
+        let mut endpoint = Endpoint::connecting(RUNNER_NAME);
+        endpoint.connected(connection);
+
+        endpoint.failed("gone");
+
+        assert_eq!(endpoint.status(), &EndpointStatus::Failed("gone".into()));
+        assert!(endpoint.connection.is_none());
+    }
+}

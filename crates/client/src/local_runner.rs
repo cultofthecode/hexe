@@ -3,9 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use nix::errno::Errno;
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
+use gpui::App;
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::sleep;
@@ -14,23 +12,31 @@ const STARTUP_ATTEMPTS: u32 = 50;
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const GROUP_AND_OTHER_BITS: u32 = 0o077;
 
-/// A runner process started by the client. When this value is dropped, the runner gets SIGTERM:
-/// it then stops its agent sessions cleanly and exits on its own.
+/// A runner process started by the client. It is stopped when this value is dropped.
 #[derive(Debug)]
 pub struct LocalRunner {
     process: Child,
 }
 
-impl Drop for LocalRunner {
-    fn drop(&mut self) {
-        let Some(id) = self.process.id().and_then(|id| i32::try_from(id).ok()) else {
-            return;
-        };
-        match kill(Pid::from_raw(id), Signal::SIGTERM) {
-            Ok(()) | Err(Errno::ESRCH) => {}
-            Err(error) => eprintln!("cannot stop the local runner: {error}"),
-        }
+impl LocalRunner {
+    /// Stops the runner process.
+    fn stop(&mut self) -> io::Result<()> {
+        self.process.start_kill()
     }
+}
+
+/// Stops `runner` when the app quits, so the app leaves no runner behind that it started.
+pub fn stop_on_quit(runner: LocalRunner, cx: &mut App) {
+    let mut runner = Some(runner);
+    cx.on_app_quit(move |_| {
+        let stopped = runner.take().map(|mut runner| runner.stop());
+        async move {
+            if let Some(Err(error)) = stopped {
+                eprintln!("cannot stop {}: {error}", hexe_shared::RUNNER_NAME);
+            }
+        }
+    })
+    .detach();
 }
 
 /// Starts the local runner unless one already listens at `socket`, and waits until it accepts
@@ -91,12 +97,15 @@ pub fn socket_path() -> io::Result<PathBuf> {
 
 fn spawn() -> io::Result<Child> {
     let binary = runner_binary()?;
-    Command::new(&binary).spawn().map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("cannot start {}: {error}", binary.display()),
-        )
-    })
+    Command::new(&binary)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("cannot start {}: {error}", binary.display()),
+            )
+        })
 }
 
 /// The `hexe-runner` binary is expected next to the client binary.
@@ -138,5 +147,34 @@ mod tests {
 
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ensure_running_leaves_a_listening_runner_alone() {
+        let dir = temp_dir_path("running");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.join(hexe_shared::RUNNER_SOCKET_FILE);
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+        let started = ensure_running(&socket).await.unwrap();
+
+        assert!(started.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_ends_the_runner_process() {
+        let process = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut runner = LocalRunner { process };
+
+        runner.stop().unwrap();
+
+        let status = runner.process.wait().await.unwrap();
+        assert!(!status.success());
     }
 }

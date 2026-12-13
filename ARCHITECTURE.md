@@ -52,6 +52,7 @@ hexe/
             ├── rpc.rs            # Connections to endpoints; today only the local runner (infrastructure)
             ├── local_runner.rs   # Starts the local runner when needed; keeps it running if the setting says so
             ├── features/<feature>/   # Suite-wide features: settings
+            ├── modules/mod.rs    # The list of modules, in the order of the rail
             └── modules/<module>/
                 ├── mod.rs        # Module root: its sidebar, its main pane, its action registration
                 └── features/<feature>/
@@ -242,7 +243,7 @@ Skip this step if the slice does not cross the wire.
 
 5. **Communication between slices.** If other slices must react to this slice, emit a typed event (`impl EventEmitter<SessionsEvent> for SessionsView`, `cx.emit(...)`). Wire slices of the same module in the module's `mod.rs`.
 
-The connections in `crate::rpc` do not exist yet. The first GPUI slice that talks to the runner must add them there, together with the code that runs the `tokio` runtime next to the GPUI executor. It does not belong inside a slice.
+`crate::rpc` owns one `tokio` runtime on a thread of its own (`rpc::Runtime`, a GPUI global) and does all runner I/O there. Each endpoint is an `Entity<rpc::Endpoint>` with its status and its `rpc::Connection`. The methods of a connection, such as `call`, only use runtime-agnostic channels, so a view awaits them in `cx.spawn`, updates its state and calls `cx.notify()`. Slices never start their own runtime and never use `tokio` I/O on the GPUI executor.
 
 ### Step 5: Test the slice
 
