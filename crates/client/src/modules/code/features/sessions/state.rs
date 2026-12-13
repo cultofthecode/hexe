@@ -146,7 +146,10 @@ mod tests {
 
         assert!(state.sessions.is_empty());
         assert!(!state.is_starting);
-        assert_eq!(state.error, Some("Hexe Runner is not connected.".into()));
+        assert_eq!(
+            state.error,
+            Some(StartError::NotConnected.to_string().into())
+        );
     }
 
     #[test]

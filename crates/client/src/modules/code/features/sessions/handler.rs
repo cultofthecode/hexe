@@ -2,11 +2,16 @@
 
 use std::fmt;
 use std::path::Path;
+use std::time::Duration;
 
 use hexe_shared::RUNNER_NAME;
 use hexe_shared::protocol::sessions::{SESSION_START, SessionStartParams, SessionStartResult};
 
 use crate::rpc::{CallError, Connection};
+
+/// How long the client waits for the runner to answer `sessions/start`. The runner answers once
+/// the agent process has started, which takes far less.
+const START_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Why the form cannot start a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,7 +28,10 @@ impl fmt::Display for InvalidInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingProjectPath => write!(f, "Choose a project folder."),
-            Self::RelativeProjectPath => write!(f, "The project folder must be an absolute path."),
+            Self::RelativeProjectPath => write!(
+                f,
+                "The project folder must be an absolute path, such as /home/you/project. ~ is not expanded."
+            ),
             Self::MissingPrompt => write!(f, "Write a first message for the agent."),
         }
     }
@@ -36,34 +44,43 @@ pub enum StartError {
     NotConnected,
     /// The call failed, or the runner refused the session.
     Call(CallError),
+    /// The runner did not answer within [`START_TIMEOUT`].
+    TimedOut,
 }
 
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotConnected => write!(f, "{RUNNER_NAME} is not connected."),
+            Self::NotConnected => write!(
+                f,
+                "{RUNNER_NAME} is not connected. Wait until the status bar says it is connected."
+            ),
             Self::Call(CallError::Rpc(error)) => write!(f, "{}", error.message),
             Self::Call(error) => write!(f, "{error}"),
+            Self::TimedOut => write!(
+                f,
+                "{RUNNER_NAME} did not answer in {} seconds. The session may still have started.",
+                START_TIMEOUT.as_secs()
+            ),
         }
     }
 }
 
-/// The params of `sessions/start` for the form's project folder and first message, both
-/// trimmed. The runner checks that the folder exists.
+/// The params of `sessions/start` for the form's project folder, trimmed, and first message,
+/// sent as it is. The runner checks that the folder exists.
 ///
 /// # Errors
 ///
 /// Fails when the folder or the message is empty, or when the folder is not an absolute path.
 pub fn validate(project_path: &str, prompt: &str) -> Result<SessionStartParams, InvalidInput> {
     let project_path = project_path.trim();
-    let prompt = prompt.trim();
     if project_path.is_empty() {
         return Err(InvalidInput::MissingProjectPath);
     }
     if !Path::new(project_path).is_absolute() {
         return Err(InvalidInput::RelativeProjectPath);
     }
-    if prompt.is_empty() {
+    if prompt.trim().is_empty() {
         return Err(InvalidInput::MissingPrompt);
     }
     Ok(SessionStartParams {
@@ -72,20 +89,30 @@ pub fn validate(project_path: &str, prompt: &str) -> Result<SessionStartParams, 
     })
 }
 
-/// Asks the runner behind `connection` to start a session with `params`.
+/// Asks the runner behind `connection` to start a session with `params`, giving up after
+/// [`START_TIMEOUT`]. Must run on the [`Runtime`](crate::rpc::Runtime), whose timer it uses.
 ///
 /// # Errors
 ///
-/// Fails when there is no connection, when the call fails, or when the runner refuses the
-/// session, for example because the project folder does not exist.
+/// Fails when there is no connection, when the call fails, when the runner refuses the session,
+/// for example because the project folder does not exist, or when it does not answer in time.
 pub async fn start_session(
     connection: Option<Connection>,
-    params: &SessionStartParams,
+    params: SessionStartParams,
 ) -> Result<SessionStartResult, StartError> {
     let connection = connection.ok_or(StartError::NotConnected)?;
-    connection
-        .call(SESSION_START, params)
+    call_start(&connection, params, START_TIMEOUT).await
+}
+
+/// Calls `sessions/start` on `connection`, giving up after `limit`.
+async fn call_start(
+    connection: &Connection,
+    params: SessionStartParams,
+    limit: Duration,
+) -> Result<SessionStartResult, StartError> {
+    tokio::time::timeout(limit, connection.call(SESSION_START, params))
         .await
+        .map_err(|_| StartError::TimedOut)?
         .map_err(StartError::Call)
 }
 
@@ -135,10 +162,19 @@ mod tests {
     }
 
     #[test]
-    fn validate_trims_the_folder_and_the_message() {
-        let validated = validate("  /projects/hexe \n", "\tFix the build  ").unwrap();
+    fn validate_trims_the_folder() {
+        let validated = validate("  /projects/hexe \n", "Fix the build").unwrap();
 
         assert_eq!(validated, params());
+    }
+
+    #[test]
+    fn validate_keeps_the_message_as_it_is() {
+        let message = "    indented code\nFix it\n";
+
+        let validated = validate("/projects/hexe", message).unwrap();
+
+        assert_eq!(validated.prompt, message);
     }
 
     #[test]
@@ -169,7 +205,7 @@ mod tests {
     async fn start_session_sends_the_params_and_returns_the_session_id() {
         let (connection, answered) = connect_to_fake_runner(Ok(json!({"sessionId": "s1"})));
 
-        let result = start_session(Some(connection), &params()).await.unwrap();
+        let result = start_session(Some(connection), params()).await.unwrap();
 
         let request = answered.await.unwrap();
         assert_eq!(request.method, SESSION_START);
@@ -186,9 +222,7 @@ mod tests {
         let error = ErrorObject::new(PROJECT_FOLDER_NOT_FOUND, message);
         let (connection, _answered) = connect_to_fake_runner(Err(error));
 
-        let error = start_session(Some(connection), &params())
-            .await
-            .unwrap_err();
+        let error = start_session(Some(connection), params()).await.unwrap_err();
 
         assert!(
             matches!(&error, StartError::Call(CallError::Rpc(error)) if error.code == PROJECT_FOLDER_NOT_FOUND)
@@ -198,8 +232,20 @@ mod tests {
 
     #[tokio::test]
     async fn start_session_fails_without_a_connection() {
-        let error = start_session(None, &params()).await.unwrap_err();
+        let error = start_session(None, params()).await.unwrap_err();
 
         assert!(matches!(error, StartError::NotConnected));
+    }
+
+    #[tokio::test]
+    async fn start_times_out_when_the_runner_does_not_answer() {
+        let (client, _silent_runner) = UnixStream::pair().unwrap();
+        let connection = Connection::open(client);
+
+        let error = call_start(&connection, params(), Duration::from_millis(50))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, StartError::TimedOut));
     }
 }

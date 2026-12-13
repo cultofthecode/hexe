@@ -1,5 +1,7 @@
 //! The new-session form in the main pane and the session list in the sidebar.
 
+use std::path::PathBuf;
+
 use gpui::{
     Action, App, ClickEvent, Context, Entity, FocusHandle, FontWeight, IntoElement,
     PathPromptOptions, Pixels, Render, SharedString, Window, div, prelude::*, px,
@@ -8,12 +10,15 @@ use hexe_shared::protocol::sessions::SessionStartParams;
 use rustcn::prelude::*;
 
 use super::actions::{ChooseProjectFolder, StartSession};
-use super::handler;
+use super::handler::{self, StartError};
 use super::state::{SessionSummary, SessionsState};
-use crate::rpc::Endpoint;
+use crate::rpc::{CallError, Endpoint, Runtime};
 
 /// The widest the new-session form gets.
 const FORM_WIDTH: Pixels = px(560.);
+
+/// The tallest the first message field gets before its text scrolls.
+const PROMPT_MAX_HEIGHT: Pixels = px(240.);
 
 /// The form that starts a session: a project folder and a first message.
 #[derive(Debug)]
@@ -65,9 +70,14 @@ impl NewSessionView {
     /// answers.
     fn start_in_background(&self, params: SessionStartParams, cx: &mut Context<Self>) {
         let connection = self.runner.read(cx).connection().cloned();
+        let answer = cx
+            .global::<Runtime>()
+            .spawn(handler::start_session(connection, params.clone()));
         let state = self.state.clone();
         cx.spawn(async move |_, cx| {
-            let result = handler::start_session(connection, &params).await;
+            let result = answer
+                .await
+                .unwrap_or(Err(StartError::Call(CallError::Closed)));
             state
                 .update(cx, |state, cx| {
                     state.apply_start_result(params, result);
@@ -78,7 +88,8 @@ impl NewSessionView {
         .detach();
     }
 
-    /// Opens the system dialog for folders and puts the chosen folder in the form.
+    /// Opens the system dialog for folders and puts the chosen folder in the form. Shows the
+    /// error when the dialog cannot open.
     fn choose_project_folder(
         &mut self,
         _: &ChooseProjectFolder,
@@ -91,16 +102,13 @@ impl NewSessionView {
             multiple: false,
             prompt: Some("Choose".into()),
         });
-        let input = self.project_path.clone();
+        let (input, state) = (self.project_path.clone(), self.state.clone());
         cx.spawn(async move |_, cx| {
-            let Ok(Ok(Some(paths))) = chosen.await else {
+            let Ok(chosen) = chosen.await else {
                 return;
             };
-            let Some(folder) = paths.first() else {
-                return;
-            };
-            let text = folder.to_string_lossy().into_owned();
-            input.update(cx, |input, cx| input.set_text(text, cx)).ok();
+            cx.update(|cx| apply_chosen_folder(chosen, &input, &state, cx))
+                .ok();
         })
         .detach();
     }
@@ -161,7 +169,8 @@ impl NewSessionView {
                 Textarea::new()
                     .id("prompt")
                     .state(&self.prompt)
-                    .placeholder("What should Claude Code do?"),
+                    .placeholder("What should Claude Code do?")
+                    .max_h(PROMPT_MAX_HEIGHT),
             )
     }
 
@@ -177,6 +186,30 @@ impl NewSessionView {
         } else {
             button.icon_start(IconName::SquareTerminal)
         }
+    }
+}
+
+/// Puts the folder chosen in the dialog into `input`, or shows on `state` why the dialog could not
+/// open. A cancelled dialog changes nothing.
+fn apply_chosen_folder(
+    chosen: gpui::Result<Option<Vec<PathBuf>>>,
+    input: &Entity<InputState>,
+    state: &Entity<SessionsState>,
+    cx: &mut App,
+) {
+    match chosen {
+        Ok(Some(paths)) => {
+            let Some(folder) = paths.first() else { return };
+            let text = folder.to_string_lossy().into_owned();
+            input.update(cx, |input, cx| input.set_text(text, cx));
+        }
+        Ok(None) => {}
+        Err(error) => state.update(cx, |state, cx| {
+            state.show_error(format!(
+                "Cannot open the folder dialog: {error}. Type the path instead."
+            ));
+            cx.notify();
+        }),
     }
 }
 
@@ -198,7 +231,9 @@ impl Render for NewSessionView {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::start_session))
             .on_action(cx.listener(Self::choose_project_folder))
+            .id("new-session")
             .size_full()
+            .overflow_y_scroll()
             .flex()
             .justify_center()
             .p_8()
@@ -240,16 +275,37 @@ impl SessionListView {
     }
 }
 
-/// The sidebar item of the session at `index`: the project name, with the first message in a
-/// tooltip.
-fn session_item(index: usize, session: &SessionSummary) -> impl IntoElement {
+/// The sidebar item of a session: the project name, with the first message below it.
+fn session_item(session: &SessionSummary, cx: &App) -> impl IntoElement {
     SidebarMenuItem::new().child(
         SidebarMenuButton::new()
-            .id(("session", index))
-            .tooltip(session.prompt.clone())
+            .id(SharedString::from(format!("session-{}", session.id)))
+            .size(SidebarMenuButtonSize::Large)
             .child(Icon::new(IconName::SquareTerminal))
-            .child(div().truncate().child(session.project_name().to_owned())),
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .child(div().truncate().child(session.project_name().to_owned()))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(cx.theme().text_xs)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(first_line(&session.prompt)),
+                    ),
+            ),
     )
+}
+
+/// The first line of `text` that is not blank, trimmed.
+fn first_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .to_owned()
 }
 
 impl Render for SessionListView {
@@ -257,8 +313,7 @@ impl Render for SessionListView {
         let sessions = &self.state.read(cx).sessions;
         let items: Vec<_> = sessions
             .iter()
-            .enumerate()
-            .map(|(index, session)| session_item(index, session))
+            .map(|session| session_item(session, cx))
             .collect();
         let empty = sessions.is_empty().then(|| {
             div()
@@ -273,5 +328,18 @@ impl Render for SessionListView {
                 .child(SidebarMenu::new().children(items))
                 .children(empty),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_line_skips_blank_lines_and_trims() {
+        assert_eq!(
+            first_line("\n   \n    Fix the build  \nthen test"),
+            "Fix the build"
+        );
     }
 }
