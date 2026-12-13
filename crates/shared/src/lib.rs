@@ -1,11 +1,19 @@
 pub mod jsonrpc;
 pub mod protocol;
 
-/// Name of the application, shared between client and server.
+/// Name of the application, shared between client and runner.
 pub const APP_NAME: &str = "Hexe Code";
 
-/// Address the local server listens on by default.
-pub const DEFAULT_SERVER_ADDRESS: &str = "127.0.0.1:7420";
+/// Name of the process that runs agents.
+pub const RUNNER_NAME: &str = "Hexe Runner";
 
-/// HTTP path where the server accepts WebSocket connections.
-pub const WEBSOCKET_PATH: &str = "/ws";
+/// Environment variable that names the user's runtime directory.
+///
+/// When it is not set, the runner uses [`HEXE_HOME_DIR`] in the user's home directory.
+pub const RUNTIME_DIR_ENV: &str = "XDG_RUNTIME_DIR";
+
+/// Hexe's directory inside the user's home directory, `~/.hexe`.
+pub const HEXE_HOME_DIR: &str = ".hexe";
+
+/// File name of the runner's Unix socket inside the user's runtime directory.
+pub const RUNNER_SOCKET_FILE: &str = "hexe-runner.sock";
