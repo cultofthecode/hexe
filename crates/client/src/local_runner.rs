@@ -31,12 +31,18 @@ pub async fn connect(socket: &Path) -> io::Result<UnixStream> {
     UnixStream::connect(socket).await
 }
 
-/// The runner's socket for the current user, by the rules in [`hexe_shared`].
-pub fn socket_path() -> PathBuf {
-    std::env::var_os(hexe_shared::RUNTIME_DIR_ENV)
-        .filter(|dir| !dir.is_empty())
-        .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join(hexe_shared::RUNNER_SOCKET_FILE)
+/// The runner's socket for the current user: in `$XDG_RUNTIME_DIR`, or in `~/.hexe` when that is
+/// not set.
+pub fn socket_path() -> io::Result<PathBuf> {
+    let dir = match std::env::var_os(hexe_shared::RUNTIME_DIR_ENV).filter(|dir| !dir.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => std::env::home_dir()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "cannot find the home directory")
+            })?
+            .join(hexe_shared::HEXE_HOME_DIR),
+    };
+    Ok(dir.join(hexe_shared::RUNNER_SOCKET_FILE))
 }
 
 fn spawn() -> io::Result<Child> {

@@ -10,7 +10,7 @@ use tokio::net::UnixStream;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let socket_path = local_runner::socket_path();
+    let socket_path = local_runner::socket_path()?;
     let _local_runner = local_runner::ensure_running(&socket_path).await?;
     let mut connection = BufReader::new(local_runner::connect(&socket_path).await?);
     let result = initialize(&mut connection).await?;

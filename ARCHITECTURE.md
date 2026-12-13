@@ -77,7 +77,7 @@ The client is one window. A narrow **module rail** switches between modules. Eac
 ### The runner and its connection
 
 - **Started by the client.** `local_runner.rs` starts the runner when none is running. The setting **Keep Hexe Runner running after the app closes** decides what happens when the app closes. Off (the default): the client stops the runner. On: the runner keeps running, and the next start of the app reuses it.
-- **Local socket, never a network port.** The runner listens on a Unix socket in the user's runtime directory, with permissions `0600`. Other users and web pages cannot reach it, and no token is needed. Hexe supports macOS and Linux; Windows is not supported for now.
+- **Local socket, never a network port.** The runner listens on a Unix socket, with permissions `0600`, in the user's runtime directory (`$XDG_RUNTIME_DIR`), or in `~/.hexe` when that is not set. Other users and web pages cannot reach it, and no token is needed. Hexe supports macOS and Linux; Windows is not supported for now.
 - **One JSON message per line.** Each JSON-RPC message is one line of JSON ended by `\n` (newline-delimited JSON). `serde_json` never writes a raw newline inside a message.
 - **JSON-RPC 2.0.** `rpc.rs` handles the suite-level `initialize` and routes every other method by its first segment to the feature, for example `sessions/start` to `features/sessions`.
 

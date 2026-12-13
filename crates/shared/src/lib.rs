@@ -7,11 +7,13 @@ pub const APP_NAME: &str = "Hexe Code";
 /// Name of the process that runs agents.
 pub const RUNNER_NAME: &str = "Hexe Runner";
 
-/// Environment variable that names the user's runtime directory on Unix.
+/// Environment variable that names the user's runtime directory.
 ///
-/// When it is not set, the runner uses the system temporary directory, which macOS keeps private
-/// to each user.
+/// When it is not set, the runner uses [`HEXE_HOME_DIR`] in the user's home directory.
 pub const RUNTIME_DIR_ENV: &str = "XDG_RUNTIME_DIR";
+
+/// Hexe's directory inside the user's home directory, `~/.hexe`.
+pub const HEXE_HOME_DIR: &str = ".hexe";
 
 /// File name of the runner's Unix socket inside the user's runtime directory.
 pub const RUNNER_SOCKET_FILE: &str = "hexe-runner.sock";

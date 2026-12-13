@@ -2,25 +2,28 @@
 //! connect.
 
 use std::io;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
-use hexe_shared::{RUNNER_SOCKET_FILE, RUNTIME_DIR_ENV};
+use hexe_shared::{HEXE_HOME_DIR, RUNNER_SOCKET_FILE, RUNTIME_DIR_ENV};
 use tokio::net::UnixListener;
 
 const OWNER_ONLY: u32 = 0o600;
+const OWNER_ONLY_DIR: u32 = 0o700;
 const GROUP_AND_OTHER_BITS: u32 = 0o077;
 
 /// Returns the path of the runner's socket for the current user: [`RUNNER_SOCKET_FILE`] in
-/// `$XDG_RUNTIME_DIR`, or in the system temporary directory when that is not set.
+/// `$XDG_RUNTIME_DIR`, or in `~/.hexe` when that is not set. Creates `~/.hexe` with
+/// permissions `0700` if it does not exist.
 ///
 /// # Errors
 ///
-/// Fails when the directory is missing or other users can open it.
+/// Fails when the home directory is unknown, the directory cannot be created, or other users can
+/// open it.
 pub fn default_path() -> io::Result<PathBuf> {
-    let dir = runtime_dir();
-    ensure_private(&dir)?;
+    let dir = runtime_dir()?;
+    prepare_private_dir(&dir)?;
     Ok(dir.join(RUNNER_SOCKET_FILE))
 }
 
@@ -39,11 +42,24 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
-/// `$XDG_RUNTIME_DIR` if it is set, otherwise the system temporary directory.
-fn runtime_dir() -> PathBuf {
-    std::env::var_os(RUNTIME_DIR_ENV)
-        .filter(|dir| !dir.is_empty())
-        .map_or_else(std::env::temp_dir, PathBuf::from)
+/// `$XDG_RUNTIME_DIR` if it is set, otherwise `~/.hexe`.
+fn runtime_dir() -> io::Result<PathBuf> {
+    if let Some(dir) = std::env::var_os(RUNTIME_DIR_ENV).filter(|dir| !dir.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    let home = std::env::home_dir()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "cannot find the home directory"))?;
+    Ok(home.join(HEXE_HOME_DIR))
+}
+
+/// Creates `dir` with permissions `0700` if it is missing, then checks that it is private.
+fn prepare_private_dir(dir: &Path) -> io::Result<()> {
+    match std::fs::DirBuilder::new().mode(OWNER_ONLY_DIR).create(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    ensure_private(dir)
 }
 
 /// Fails unless only the owner can open `dir`. This keeps other users from taking the socket
@@ -56,7 +72,7 @@ fn ensure_private(dir: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
         format!(
-            "{} can be opened by other users; set {RUNTIME_DIR_ENV} to a private directory",
+            "{0} can be opened by other users; make it private with `chmod 700 {0}`",
             dir.display()
         ),
     ))
@@ -84,5 +100,37 @@ fn remove_stale_socket(path: &Path) -> io::Result<()> {
             std::fs::remove_file(path)
         }
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("hexe-socket-test-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn prepare_private_dir_creates_missing_dir_for_owner_only() {
+        let dir = temp_dir_path("missing");
+
+        prepare_private_dir(&dir).unwrap();
+
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, OWNER_ONLY_DIR);
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn prepare_private_dir_refuses_dir_other_users_can_open() {
+        let dir = temp_dir_path("shared");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let error = prepare_private_dir(&dir).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        std::fs::remove_dir(&dir).unwrap();
     }
 }
