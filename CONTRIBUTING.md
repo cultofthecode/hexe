@@ -17,8 +17,8 @@ Read the project context files before you write or change code:
 The Cargo workspace has three crates, split by process:
 
 - **`crates/shared`** (`hexe-shared`): The wire contract. The JSON-RPC 2.0 envelope (`jsonrpc.rs`), the protocol types (`protocol.rs`) and suite-wide constants (`lib.rs`).
-- **`crates/server`** (`hexe-server`): The WebSocket server. Transport (`lib.rs`), request routing (`rpc.rs`) and the binary (`main.rs`). End-to-end tests live in `crates/server/tests/`.
-- **`crates/client`** (`hexe-client`): The client application (`main.rs`) and the local server process (`local_server.rs`).
+- **`crates/runner`** (`hexe-runner`): Hexe Runner. The connection loop (`lib.rs`), the local socket (`socket.rs`), request routing (`rpc.rs`) and the binary (`main.rs`). End-to-end tests live in `crates/runner/tests/`.
+- **`crates/client`** (`hexe-client`): The client application (`main.rs`) and the local runner process (`local_runner.rs`).
 
 `ARCHITECTURE.md` describes the target layout. New features go into `modules/<module>/features/<feature>/` and `protocol/<module>/<feature>.rs`.
 
@@ -29,10 +29,10 @@ Follow these six rules when you work on Hexe:
 1. **Read the context files first.** Read `AGENTS.md`, `ARCHITECTURE.md`, the root `Cargo.toml` and the `justfile` before you plan or edit code.
 2. **Respect crate and slice boundaries.**
    - Put protocol types, JSON-RPC envelopes and method names in `crates/shared`. This crate holds types and constants only: no I/O and no business logic.
-   - Keep server state, RPC dispatch and backend logic in `crates/server`. Expose testable interfaces through `crates/server/src/lib.rs`.
-   - Keep client orchestration and local server spawning in `crates/client`.
+   - Keep runner state, RPC dispatch and agent logic in `crates/runner`. Expose testable interfaces through `crates/runner/src/lib.rs`.
+   - Keep client orchestration and local runner spawning in `crates/client`.
    - Do not create circular dependencies between crates or between Hexe modules. Follow the dependency table in `ARCHITECTURE.md`.
-3. **Keep the protocol in sync.** When you change the protocol or `jsonrpc.rs` in `crates/shared`, update the client and the server in the same change. Bump `PROTOCOL_VERSION` on every breaking change. Verify the change with the end-to-end tests in `crates/server/tests/`.
+3. **Keep the protocol in sync.** When you change the protocol or `jsonrpc.rs` in `crates/shared`, update the client and the runner in the same change. Bump `PROTOCOL_VERSION` on every breaking change. Verify the change with the end-to-end tests in `crates/runner/tests/`.
 4. **Keep diffs small.** Change only the files the task needs. Do not do unrelated refactors, formatting sweeps or dependency updates.
 5. **Run all checks.** Run the full verification (section 5) with zero warnings before you finish.
 6. **Do not bypass checks.** Never use `#[allow(...)]`, `.unwrap()`, `todo!()` or `unimplemented!()` to silence compiler or Clippy warnings in production code.
@@ -55,7 +55,7 @@ Simplify architecture and boilerplate, but never remove these safeguards:
 
 - **Validate trust boundaries.** Always validate incoming JSON-RPC messages and external process inputs.
 - **Keep error context.** Never replace a propagated `Result` error with `.unwrap()`, `.expect()` or `.ok()` to save lines.
-- **Clean up processes and tasks.** Always stop child processes (for example in `crates/client/src/local_server.rs`) and close WebSocket connections cleanly on drop or shutdown.
+- **Clean up processes and tasks.** Always stop child processes (for example in `crates/client/src/local_runner.rs`) and close local socket connections cleanly on drop or shutdown.
 
 ## 4. Environment setup
 
@@ -83,7 +83,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 RUSTFLAGS="-D warnings" cargo test --workspace --all-targets --locked
 ```
 
-CI runs the tests on Linux, macOS and Windows.
+CI runs the tests on Linux and macOS.
 
 ## 6. Rust coding standards
 
@@ -91,20 +91,20 @@ Follow the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) an
 
 ### 6.1 Error handling
 
-- **Libraries (`crates/shared`, `crates/server/src/lib.rs`):** Define typed errors as explicit error enums that map to JSON-RPC error codes. Do not return untyped errors from library or protocol functions.
-- **Binaries and tests (`crates/client`, `crates/server/src/main.rs`, `tests/`):** Add context to errors from startup, process management (`local_server.rs`) and tests.
+- **Libraries (`crates/shared`, `crates/runner/src/lib.rs`):** Define typed errors as explicit error enums that map to JSON-RPC error codes. Do not return untyped errors from library or protocol functions.
+- **Binaries and tests (`crates/client`, `crates/runner/src/main.rs`, `tests/`):** Add context to errors from startup, process management (`local_runner.rs`) and tests.
 - **No panics in production code:** Do not use `.unwrap()` or `.expect()` in library or request-handling paths. Propagate errors with `?`. If an invariant cannot fail, say why with `.expect("invariant: <reason>")`.
 
 ### 6.2 Protocol and API design (`crates/shared`)
 
 - **Use typed structures.** Model protocol states, JSON-RPC methods and payloads as Rust structs and enums with `serde` derives. Do not use raw `serde_json::Value` maps when the schema is known.
 - **Accept borrowed types.** Use `&str` instead of `&String`, `&[T]` instead of `&Vec<T>` and `impl AsRef<Path>` instead of `PathBuf` in function parameters.
-- **Limit visibility.** Keep items private by default. Use `pub(crate)` to share items between Rust modules inside a crate. Expose `pub` items only from `crates/shared` or `crates/server/src/lib.rs`.
+- **Limit visibility.** Keep items private by default. Use `pub(crate)` to share items between Rust modules inside a crate. Expose `pub` items only from `crates/shared` or `crates/runner/src/lib.rs`.
 
-### 6.3 Async, WebSockets and process lifecycle
+### 6.3 Async, local sockets and process lifecycle
 
-- **Do not block the async runtime.** Never call blocking I/O (`std::fs`, synchronous sleeps, blocking locks held across `.await`) inside async WebSocket or RPC handlers. Use `tokio` async I/O or `tokio::task::spawn_blocking`.
-- **Stop background tasks and child processes.** If you edit `crates/client/src/local_server.rs` or server tasks, make sure child processes and background tasks stop cleanly on drop or shutdown.
+- **Do not block the async runtime.** Never call blocking I/O (`std::fs`, synchronous sleeps, blocking locks held across `.await`) inside async connection or RPC handlers. Use `tokio` async I/O or `tokio::task::spawn_blocking`.
+- **Stop background tasks and child processes.** If you edit `crates/client/src/local_runner.rs` or runner tasks, make sure child processes and background tasks stop cleanly on drop or shutdown.
 - **Handle dropped connections.** Async message loops and `select!` branches must handle partial reads, partial writes and closed sockets without a panic.
 
 ### 6.4 Unsafe code and dependencies
@@ -114,21 +114,21 @@ Follow the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) an
 
 ## 7. Testing rules
 
-- **Unit tests:** Put unit tests in a `#[cfg(test)] mod tests` block at the bottom of the file they test, for example JSON-RPC parsing in `crates/shared/src/jsonrpc.rs` or request handling in `crates/server/src/rpc.rs`.
-- **End-to-end tests:** Put WebSocket and client-server tests in `crates/server/tests/`, as `crates/server/tests/websocket.rs` does. New slices use `crates/server/tests/<module>_<feature>.rs`. Keep server logic in `crates/server/src/lib.rs` so tests can start servers in process.
-- **Deterministic tests:** Bind test servers to ephemeral ports (`127.0.0.1:0`). Use synchronization primitives instead of fixed sleeps. Do not rely on network access. Do not hard-code paths or executable suffixes.
+- **Unit tests:** Put unit tests in a `#[cfg(test)] mod tests` block at the bottom of the file they test, for example JSON-RPC parsing in `crates/shared/src/jsonrpc.rs` or request handling in `crates/runner/src/rpc.rs`.
+- **End-to-end tests:** Put local socket and client-runner tests in `crates/runner/tests/`, as `crates/runner/tests/initialize.rs` does. New slices use `crates/runner/tests/<feature>.rs`. Keep runner logic in `crates/runner/src/lib.rs` so tests can start runners in process.
+- **Deterministic tests:** Bind test runners to a temporary socket with a unique name, never to the user's default socket and never to a network port. Use synchronization primitives instead of fixed sleeps. Do not rely on network access. Do not hard-code paths.
 - **Bug fix tests:** Every bug fix PR includes a regression test that fails without the fix.
 
 ## 8. Documentation rules
 
-- **Update the architecture.** If you change the wire protocol, RPC methods or the client-server lifecycle, update `ARCHITECTURE.md` in the same PR. Update `AGENTS.md` if agent workflows change.
-- **Write Rustdoc comments.** Document public types and functions in `crates/shared` and `crates/server/src/lib.rs` with `///` comments. Add `# Errors` and `# Examples` sections where they help, and link types with intra-doc links (such as `` [`protocol`] ``). Do not write comments inside function bodies.
+- **Update the architecture.** If you change the wire protocol, RPC methods or the client-runner lifecycle, update `ARCHITECTURE.md` in the same PR. Update `AGENTS.md` if agent workflows change.
+- **Write Rustdoc comments.** Document public types and functions in `crates/shared` and `crates/runner/src/lib.rs` with `///` comments. Add `# Errors` and `# Examples` sections where they help, and link types with intra-doc links (such as `` [`protocol`] ``). Do not write comments inside function bodies.
 
 ## 9. Git and pull request workflow
 
 ### 9.1 Commit messages
 
-Write commit messages in the [gitmoji](https://gitmoji.dev/) format. Start the summary with the emoji that shows the intent of the change. Use the Unicode emoji, not the `:shortcode:`. Use the crate as the scope (`shared`, `server`, `client`, `docs`) when it helps:
+Write commit messages in the [gitmoji](https://gitmoji.dev/) format. Start the summary with the emoji that shows the intent of the change. Use the Unicode emoji, not the `:shortcode:`. Use the crate as the scope (`shared`, `runner`, `client`, `docs`) when it helps:
 
 ```text
 <emoji> [(<scope>)] <imperative summary>
@@ -138,8 +138,8 @@ Write commit messages in the [gitmoji](https://gitmoji.dev/) format. Start the s
 
 - **Examples:**
   - `✨ (shared) Add heartbeat message variant to protocol`
-  - `🐛 (client) Terminate local_server child process on exit`
-  - `✅ (server) Add websocket reconnection test case`
+  - `🐛 (client) Terminate local_runner child process on exit`
+  - `✅ (runner) Add local socket reconnection test case`
 - **Common emojis:**
 
   | Emoji | Use it for |

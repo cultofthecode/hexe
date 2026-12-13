@@ -7,7 +7,7 @@
 //! lookup, flags, environment, initialize handshake, control protocol, end of
 //! input and shutdown.
 //!
-//! Run it with `cargo run -p hexe-server --example claude_proof -- <dir> <prompt>`.
+//! Run it with `cargo run -p hexe-runner --example claude_proof -- <dir> <prompt>`.
 //! It allows every permission request, so point it at a scratch directory.
 
 use std::{

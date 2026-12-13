@@ -1,39 +1,32 @@
-mod local_server;
+mod local_runner;
 
 use std::error::Error;
 
-use futures_util::{SinkExt, StreamExt};
+use hexe_shared::APP_NAME;
 use hexe_shared::jsonrpc::{Request, RequestId, Response};
 use hexe_shared::protocol::{INITIALIZE, InitializeParams, InitializeResult, PROTOCOL_VERSION};
-use hexe_shared::{APP_NAME, DEFAULT_SERVER_ADDRESS, WEBSOCKET_PATH};
-use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
-
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let (url, _local_server) = match std::env::args().nth(1) {
-        Some(url) => (url, None),
-        None => (local_url(), local_server::ensure_running().await?),
-    };
-    let (mut socket, _) = tokio_tungstenite::connect_async(&url).await?;
-    let result = initialize(&mut socket).await?;
+    let socket_path = local_runner::socket_path()?;
+    let _local_runner = local_runner::ensure_running(&socket_path).await?;
+    let mut connection = BufReader::new(local_runner::connect(&socket_path).await?);
+    let result = initialize(&mut connection).await?;
     println!(
-        "Connected to {} at {url} (protocol v{})",
-        result.server_name, result.protocol_version
+        "Connected to {} at {} (protocol v{})",
+        result.server_name,
+        socket_path.display(),
+        result.protocol_version
     );
     Ok(())
 }
 
-/// URL of the server on this machine.
-fn local_url() -> String {
-    format!("ws://{DEFAULT_SERVER_ADDRESS}{WEBSOCKET_PATH}")
-}
-
-/// Performs the protocol handshake with the server.
-async fn initialize(socket: &mut Socket) -> Result<InitializeResult, Box<dyn Error>> {
+/// Performs the protocol handshake with the runner.
+async fn initialize(
+    connection: &mut BufReader<UnixStream>,
+) -> Result<InitializeResult, Box<dyn Error>> {
     let params = InitializeParams {
         protocol_version: PROTOCOL_VERSION,
         client_name: format!("{APP_NAME} client"),
@@ -43,18 +36,20 @@ async fn initialize(socket: &mut Socket) -> Result<InitializeResult, Box<dyn Err
         INITIALIZE,
         serde_json::to_value(params)?,
     );
-    let response = call(socket, &request).await?;
+    let response = call(connection, &request).await?;
     Ok(serde_json::from_value(response.into_result()?)?)
 }
 
-/// Sends a request and waits for the next text frame as its response.
-async fn call(socket: &mut Socket, request: &Request) -> Result<Response, Box<dyn Error>> {
-    socket
-        .send(Message::text(serde_json::to_string(request)?))
-        .await?;
-    let reply = socket
-        .next()
-        .await
-        .ok_or("server closed the connection")??;
-    Ok(serde_json::from_str(reply.to_text()?)?)
+/// Sends a request as one line and reads the next line as its response.
+async fn call(
+    connection: &mut BufReader<UnixStream>,
+    request: &Request,
+) -> Result<Response, Box<dyn Error>> {
+    let line = serde_json::to_string(request)? + "\n";
+    connection.get_mut().write_all(line.as_bytes()).await?;
+    let mut reply = String::new();
+    if connection.read_line(&mut reply).await? == 0 {
+        return Err("runner closed the connection".into());
+    }
+    Ok(serde_json::from_str(&reply)?)
 }

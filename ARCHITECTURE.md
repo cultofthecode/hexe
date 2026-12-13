@@ -77,7 +77,8 @@ The client is one window. A narrow **module rail** switches between modules. Eac
 ### The runner and its connection
 
 - **Started by the client.** `local_runner.rs` starts the runner when none is running. The setting **Keep Hexe Runner running after the app closes** decides what happens when the app closes. Off (the default): the client stops the runner. On: the runner keeps running, and the next start of the app reuses it.
-- **Local socket, never a network port.** On macOS and Linux the runner listens on a Unix socket in the user's runtime directory, with permissions `0600`. On Windows it listens on a named pipe that only the current user can open. Other users and web pages cannot reach it, and no token is needed.
+- **Local socket, never a network port.** The runner listens on a Unix socket, with permissions `0600`, in the user's runtime directory (`$XDG_RUNTIME_DIR`), or in `~/.hexe` when that is not set. Other users and web pages cannot reach it, and no token is needed. Hexe supports macOS and Linux; Windows is not supported for now.
+- **One JSON message per line.** Each JSON-RPC message is one line of JSON ended by `\n` (newline-delimited JSON). `serde_json` never writes a raw newline inside a message.
 - **JSON-RPC 2.0.** `rpc.rs` handles the suite-level `initialize` and routes every other method by its first segment to the feature, for example `sessions/start` to `features/sessions`.
 
 ### Agents
@@ -103,7 +104,7 @@ The runner starts the installed `claude` binary itself and speaks its stream-jso
 - **Read.** Each stdout line is one JSON message. Blank lines and lines that do not start with `{` are skipped. The adapter maps each message to shared session events. Permission prompts arrive as `control_request` messages with the subtype `can_use_tool`. The adapter answers with a `control_response`: `allow` with `updatedInput` (the original input if unchanged), or `deny` with a message. A `control_cancel_request` withdraws a pending request: the adapter stops waiting for it and sends no answer, as the SDK does. A control request with a subtype the adapter does not handle gets an `error` response.
 - **End of a run.** A `result` message ends a turn. An interactive session, such as one in Hexe Code, keeps stdin open after a turn and waits for the next prompt until it is stopped. Only a one-shot run, which sends a single prompt, ends on its own. It keeps stdin open until `claude` reports `session_state_changed` with the state `idle` after a result, because background tasks can still start turns and ask for permission. If `idle` does not come within `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` (10 minutes by default, `0` waits without a limit) after the result, the run ends anyway, as in the SDK. The adapter then closes stdin, and `claude` exits on its own.
 - **Interrupt.** To stop a turn, the adapter sends an `interrupt` control request. `claude` ends the turn with a `result` and waits for the next prompt.
-- **Stop.** To stop the session, the adapter closes stdin and waits 5 seconds for `claude` to exit. In that time `claude` writes its session file. If `claude` is still running, the adapter sends SIGTERM and waits 5 more seconds, then kills it. On Windows the SIGTERM step terminates the process. `claude` starts its own children (MCP servers, shell commands, background tasks), and a signal to `claude` alone does not reach them. So the adapter starts `claude` in its own process group and sends SIGTERM and SIGKILL to the whole group. On Windows it puts `claude` in a job object that kills all its processes when it closes. The adapter also stops the group when a session is dropped, so a dropped session never leaves a process behind. All of this is async `tokio` I/O.
+- **Stop.** To stop the session, the adapter closes stdin and waits 5 seconds for `claude` to exit. In that time `claude` writes its session file. If `claude` is still running, the adapter sends SIGTERM and waits 5 more seconds, then kills it. `claude` starts its own children (MCP servers, shell commands, background tasks), and a signal to `claude` alone does not reach them. So the adapter starts `claude` in its own process group and sends SIGTERM and SIGKILL to the whole group. The adapter also stops the group when a session is dropped, so a dropped session never leaves a process behind. All of this is async `tokio` I/O.
 - **Sign-in.** Hexe never reads, stores or forwards Claude credentials. `claude` uses the user's own sign-in: a Claude subscription, an API key or a cloud provider. Anthropic's legal and compliance page for Claude Code allows a user to sign in to the unmodified Claude Code binary with their own subscription. It forbids apps that offer claude.ai login themselves, handle Claude tokens, or pay for or resell usage on behalf of their users. Hexe does none of these. For the same reason, the runner never modifies the binary and never removes any of its sign-in methods.
 
 #### Shared session events
@@ -123,7 +124,7 @@ Every adapter maps its agent's output to these events. Each event also carries t
 
 Other messages (hook output, rate limits, state changes) keep only the raw message. Codex fits the same set: its agent messages, command and file-change items, approval requests and turn completion map to `message`, `tool_call`, `tool_result`, `permission_request`, `usage` and `done`.
 
-`crates/server/examples/claude_proof.rs` is a throwaway proof of this design. It starts `claude`, prints the shared events, allows permission requests and stops the session. It runs one prompt, and it signals only the `claude` process.
+`crates/runner/examples/claude_proof.rs` is a throwaway proof of this design. It starts `claude`, prints the shared events, allows permission requests and stops the session. It runs one prompt, and it signals only the `claude` process.
 
 #### Open questions for HEX-9
 
@@ -250,7 +251,7 @@ The connections in `crate::rpc` do not exist yet. The first GPUI slice that talk
 3. Add end-to-end runner tests in `crates/runner/tests/<feature>.rs`. Start a runner on a temporary socket and talk to it over that socket.
 4. Test agent adapters against a fake agent process, not the real agent, so tests need no sign-in and no network.
 5. Add `#[gpui::test]` tests in `view.rs` only to check action dispatch, focus or state-to-UI reactivity.
-6. Tests run on Linux, macOS and Windows in CI. Do not hard-code paths, socket names or executable suffixes.
+6. Tests run on Linux and macOS in CI. Do not hard-code paths or socket names.
 
 ## 5. Code standards
 
