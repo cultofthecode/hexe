@@ -1,6 +1,6 @@
 //! The new-session form in the main pane and the session list in the sidebar.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::{
     Action, App, ClickEvent, Context, Entity, FocusHandle, FontWeight, IntoElement,
@@ -10,9 +10,9 @@ use hexe_shared::protocol::sessions::SessionStartParams;
 use rustcn::prelude::*;
 
 use super::actions::{ChooseProjectFolder, StartSession};
-use super::handler::{self, StartError};
-use super::state::{SessionSummary, SessionsState};
-use crate::rpc::{CallError, Endpoint, Runtime};
+use super::handler;
+use super::state::{START_PATIENCE, SessionSummary, SessionsState, StartId};
+use crate::rpc::Endpoint;
 
 /// The widest the new-session form gets.
 const FORM_WIDTH: Pixels = px(560.);
@@ -54,8 +54,9 @@ impl NewSessionView {
             Ok(params) => params,
             Err(error) => return self.update_state(cx, |state| state.show_error(error)),
         };
-        if self.update_state(cx, SessionsState::begin_start) {
-            self.start_in_background(params, cx);
+        if let Some(start) = self.update_state(cx, SessionsState::begin_start) {
+            self.start_in_background(start, params, cx);
+            self.stop_waiting_after_patience(start, cx);
         }
     }
 
@@ -67,20 +68,36 @@ impl NewSessionView {
     }
 
     /// Asks the runner to start the session with `params` and shows the outcome when it
-    /// answers.
-    fn start_in_background(&self, params: SessionStartParams, cx: &mut Context<Self>) {
+    /// answers, even after [`START_PATIENCE`].
+    fn start_in_background(
+        &self,
+        start: StartId,
+        params: SessionStartParams,
+        cx: &mut Context<Self>,
+    ) {
         let connection = self.runner.read(cx).connection().cloned();
-        let answer = cx
-            .global::<Runtime>()
-            .spawn(handler::start_session(connection, params.clone()));
         let state = self.state.clone();
         cx.spawn(async move |_, cx| {
-            let result = answer
-                .await
-                .unwrap_or(Err(StartError::Call(CallError::Closed)));
+            let result = handler::start_session(connection, &params).await;
             state
                 .update(cx, |state, cx| {
-                    state.apply_start_result(params, result);
+                    state.apply_start_result(start, params, result);
+                    cx.notify();
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Frees the Start button from `start` if the runner has not answered after
+    /// [`START_PATIENCE`].
+    fn stop_waiting_after_patience(&self, start: StartId, cx: &mut Context<Self>) {
+        let state = self.state.clone();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(START_PATIENCE).await;
+            state
+                .update(cx, |state, cx| {
+                    state.stop_waiting(start);
                     cx.notify();
                 })
                 .ok();
@@ -189,28 +206,45 @@ impl NewSessionView {
     }
 }
 
-/// Puts the folder chosen in the dialog into `input`, or shows on `state` why the dialog could not
-/// open. A cancelled dialog changes nothing.
+/// Puts the folder chosen in the dialog into `input`, or shows on `state` why it cannot. A
+/// cancelled dialog changes nothing.
 fn apply_chosen_folder(
     chosen: gpui::Result<Option<Vec<PathBuf>>>,
     input: &Entity<InputState>,
     state: &Entity<SessionsState>,
     cx: &mut App,
 ) {
-    match chosen {
-        Ok(Some(paths)) => {
-            let Some(folder) = paths.first() else { return };
-            let text = folder.to_string_lossy().into_owned();
-            input.update(cx, |input, cx| input.set_text(text, cx));
+    let folder = match chosen {
+        Ok(paths) => paths.and_then(|paths| paths.into_iter().next()),
+        Err(error) => {
+            let message = format!("Cannot open the folder dialog: {error}. Type the path instead.");
+            return show_error(state, message, cx);
         }
-        Ok(None) => {}
-        Err(error) => state.update(cx, |state, cx| {
-            state.show_error(format!(
-                "Cannot open the folder dialog: {error}. Type the path instead."
-            ));
-            cx.notify();
-        }),
+    };
+    let Some(folder) = folder else { return };
+    match folder_text(&folder) {
+        Ok(text) => input.update(cx, |input, cx| input.set_text(text, cx)),
+        Err(message) => show_error(state, message, cx),
     }
+}
+
+/// The path of `folder` as text. Fails for a path that is not valid UTF-8, because
+/// `sessions/start` carries the path as a string and a lossy copy would name another folder.
+fn folder_text(folder: &Path) -> Result<String, String> {
+    folder.to_str().map(str::to_owned).ok_or_else(|| {
+        format!(
+            "Hexe cannot use {} because its path is not valid UTF-8.",
+            folder.display()
+        )
+    })
+}
+
+/// Shows `message` on `state` and redraws its views.
+fn show_error(state: &Entity<SessionsState>, message: String, cx: &mut App) {
+    state.update(cx, |state, cx| {
+        state.show_error(message);
+        cx.notify();
+    });
 }
 
 /// The alert that says why the session did not start.
@@ -225,7 +259,7 @@ fn error_alert(error: SharedString) -> impl IntoElement {
 impl Render for NewSessionView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
-        let (is_starting, error) = (state.is_starting, state.error.clone());
+        let (is_starting, error) = (state.is_starting(), state.error.clone());
         let theme = cx.theme();
         div()
             .track_focus(&self.focus_handle)
@@ -334,6 +368,22 @@ impl Render for SessionListView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_text_keeps_a_utf8_path_as_it_is() {
+        assert_eq!(
+            folder_text(Path::new("/projects/ hexe ")).unwrap(),
+            "/projects/ hexe "
+        );
+    }
+
+    #[test]
+    fn folder_text_rejects_a_path_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let folder = Path::new(std::ffi::OsStr::from_bytes(b"/projects/caf\xe9"));
+
+        assert!(folder_text(folder).is_err());
+    }
 
     #[test]
     fn first_line_skips_blank_lines_and_trims() {
