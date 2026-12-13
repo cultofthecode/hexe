@@ -41,6 +41,7 @@ name = "hexe-client"
 version = "0.1.0"
 dependencies = [
  "hexe-shared",
+ "nix",
  "serde_json",
  "tokio",
 ]

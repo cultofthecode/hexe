@@ -9,6 +9,8 @@ use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::path::Path;
 use std::process::ExitStatus;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use hexe_shared::protocol::sessions::SessionEvent;
@@ -17,7 +19,7 @@ use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -27,11 +29,19 @@ use events::{EventMapper, str_at};
 /// How long each shutdown step waits for `claude` to exit, as in the Python SDK.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
+/// How long the adapter keeps reading stdout after `claude` has exited, for lines still in the
+/// pipe. A process that `claude` started can hold stdout open, so the adapter does not wait for
+/// the end of stdout.
+const STDOUT_DRAIN_LIMIT: Duration = Duration::from_secs(1);
+
+/// The answer to every permission request until a client can answer them.
+const PERMISSION_DENIED_MESSAGE: &str = "Hexe cannot answer permission requests yet.";
+
 /// One running `claude` process in its own process group. Dropping it kills the whole group, so
 /// a dropped session never leaves a process behind.
 #[derive(Debug)]
 pub(crate) struct ClaudeSession {
-    process_group: Pid,
+    process_group: ProcessGroup,
     close_input: Option<oneshot::Sender<()>>,
     io_task: JoinHandle<()>,
 }
@@ -63,13 +73,13 @@ impl ClaudeSession {
         if self.wait_for_exit().await {
             return;
         }
-        signal_group(self.process_group, Signal::SIGTERM);
+        self.process_group.signal(Signal::SIGTERM);
         if self.wait_for_exit().await {
             return;
         }
-        signal_group(self.process_group, Signal::SIGKILL);
-        if let Err(error) = (&mut self.io_task).await {
-            eprintln!("claude session task failed: {error}");
+        self.process_group.signal(Signal::SIGKILL);
+        if !self.wait_for_exit().await {
+            self.io_task.abort();
         }
     }
 
@@ -81,13 +91,13 @@ impl ClaudeSession {
         events: mpsc::UnboundedSender<SessionEvent>,
     ) -> io::Result<Self> {
         let mut child = command::claude_command(cli, project).spawn()?;
-        let process_group = process_group_of(&child)?;
+        let process_group = ProcessGroup::led_by(&child)?;
         let stdin = child.stdin.take();
-        let stdout = child.stdout.take().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::BrokenPipe, "stdout of claude is not piped")
-        })?;
+        let stdout = child.stdout.take().ok_or_else(|| not_piped("stdout"))?;
+        let stderr = child.stderr.take().ok_or_else(|| not_piped("stderr"))?;
+        tokio::spawn(copy_to_runner_stderr(stderr));
         let (close_input, input_closed) = oneshot::channel();
-        let connection = Connection::new(stdin, prompt, events);
+        let connection = Connection::new(stdin, prompt, events, process_group.clone());
         let io_task = tokio::spawn(connection.run(child, stdout, input_closed));
         Ok(Self {
             process_group,
@@ -104,25 +114,108 @@ impl ClaudeSession {
 
 impl Drop for ClaudeSession {
     fn drop(&mut self) {
-        signal_group(self.process_group, Signal::SIGKILL);
+        self.process_group.signal(Signal::SIGKILL);
     }
 }
 
-/// The process group `claude` leads. It was started with `process_group(0)`, so the group id
-/// is its process id.
-fn process_group_of(child: &Child) -> io::Result<Pid> {
-    let id = child
-        .id()
-        .ok_or_else(|| io::Error::other("claude exited before it got a process group"))?;
-    Ok(Pid::from_raw(i32::try_from(id).map_err(io::Error::other)?))
+/// The process group `claude` leads. Once `claude` has been reaped, its id can be given to an
+/// unrelated process, so the group then gets one last SIGKILL and no signal after that.
+#[derive(Debug, Clone)]
+struct ProcessGroup {
+    id: Pid,
+    swept: Arc<AtomicBool>,
 }
 
-/// Sends `signal` to every process in `group`. A group that no longer exists is fine.
-fn signal_group(group: Pid, signal: Signal) {
-    match killpg(group, signal) {
-        Ok(()) | Err(Errno::ESRCH) => {}
-        Err(error) => eprintln!("cannot send {signal} to claude's process group: {error}"),
+impl ProcessGroup {
+    /// The group of `child`, which was started with `process_group(0)`, so the group id is its
+    /// process id.
+    fn led_by(child: &Child) -> io::Result<Self> {
+        let id = child
+            .id()
+            .ok_or_else(|| io::Error::other("claude exited before it got a process group"))?;
+        Ok(Self {
+            id: Pid::from_raw(i32::try_from(id).map_err(io::Error::other)?),
+            swept: Arc::new(AtomicBool::new(false)),
+        })
     }
+
+    /// Sends `signal` to every process in the group, unless the group was swept.
+    fn signal(&self, signal: Signal) {
+        if self.swept.load(Ordering::SeqCst) {
+            return;
+        }
+        match killpg(self.id, signal) {
+            Ok(()) | Err(Errno::ESRCH) => {}
+            Err(error) => eprintln!("cannot send {signal} to claude's process group: {error}"),
+        }
+    }
+
+    /// Kills what is left of the group right after `claude` was reaped, then stops signalling it.
+    fn sweep(&self) {
+        self.signal(Signal::SIGKILL);
+        self.swept.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The lines `claude` writes to stdout. A line that is not valid UTF-8 is decoded lossily, so
+/// one bad byte does not stop the reading.
+#[derive(Debug)]
+struct StdoutLines {
+    reader: Option<BufReader<ChildStdout>>,
+    buffer: Vec<u8>,
+}
+
+impl StdoutLines {
+    /// Reads from `stdout`.
+    fn new(stdout: ChildStdout) -> Self {
+        Self {
+            reader: Some(BufReader::new(stdout)),
+            buffer: Vec::new(),
+        }
+    }
+
+    /// Whether more lines can come.
+    fn is_open(&self) -> bool {
+        self.reader.is_some()
+    }
+
+    /// The next line, or `None` once stdout has ended. A read error closes stdout, so
+    /// `claude` gets an error when it writes instead of blocking on a full pipe.
+    async fn next(&mut self) -> Option<String> {
+        let reader = self.reader.as_mut()?;
+        self.buffer.clear();
+        match reader.read_until(b'\n', &mut self.buffer).await {
+            Ok(0) => self.close(),
+            Ok(_) => Some(String::from_utf8_lossy(&self.buffer).into_owned()),
+            Err(error) => {
+                log_io_error(error);
+                self.close()
+            }
+        }
+    }
+
+    /// Stops reading and closes the pipe.
+    fn close(&mut self) -> Option<String> {
+        self.reader = None;
+        None
+    }
+}
+
+/// Copies what `claude` writes to stderr to the runner's stderr. `claude` runs in its own
+/// process group, so writing to the terminal itself could stop it with SIGTTOU.
+async fn copy_to_runner_stderr(mut stderr: ChildStderr) {
+    tokio::io::copy(&mut stderr, &mut tokio::io::stderr())
+        .await
+        .map(drop)
+        .unwrap_or_else(log_io_error);
+}
+
+/// The error for a standard stream that should be piped but is not.
+fn not_piped(stream: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        format!("{stream} of claude is not piped"),
+    )
 }
 
 /// The SDK's control protocol state of one `claude` process, and where its events go.
@@ -134,6 +227,7 @@ struct Connection {
     prompt: Option<String>,
     mapper: EventMapper,
     events: mpsc::UnboundedSender<SessionEvent>,
+    process_group: ProcessGroup,
 }
 
 impl Connection {
@@ -142,6 +236,7 @@ impl Connection {
         stdin: Option<ChildStdin>,
         prompt: String,
         events: mpsc::UnboundedSender<SessionEvent>,
+        process_group: ProcessGroup,
     ) -> Self {
         Self {
             stdin,
@@ -150,45 +245,62 @@ impl Connection {
             prompt: Some(prompt),
             mapper: EventMapper::default(),
             events,
+            process_group,
         }
     }
 
-    /// Opens the control protocol, then handles each stdout line until `claude` closes stdout.
-    /// Closes stdin when `input_closed` fires or its sender is dropped. Sends `exited` last,
-    /// once the process has ended.
+    /// Opens the control protocol and handles `claude`'s output until the process exits. Then
+    /// sweeps the process group, handles the lines still in the pipe and sends `exited` last.
     async fn run(
         mut self,
         mut child: Child,
         stdout: ChildStdout,
-        mut input_closed: oneshot::Receiver<()>,
+        input_closed: oneshot::Receiver<()>,
     ) {
         self.initialize().await.unwrap_or_else(log_io_error);
-        let mut lines = BufReader::new(stdout).lines();
+        let mut lines = StdoutLines::new(stdout);
+        let status = self
+            .serve_until_exit(&mut child, &mut lines, input_closed)
+            .await;
+        self.process_group.sweep();
+        self.drain(&mut lines).await;
+        self.emit(events::exited(exit_code(status)));
+    }
+
+    /// Handles stdout lines and closes stdin when `input_closed` fires or its sender is
+    /// dropped, until `claude` exits. Returns its exit status.
+    async fn serve_until_exit(
+        &mut self,
+        child: &mut Child,
+        lines: &mut StdoutLines,
+        mut input_closed: oneshot::Receiver<()>,
+    ) -> io::Result<ExitStatus> {
         loop {
             tokio::select! {
                 biased;
-                line = lines.next_line() => if !self.on_read(line).await {
-                    break;
-                },
+                Some(line) = lines.next(), if lines.is_open() => self.handle_line(&line).await,
                 _ = &mut input_closed, if self.stdin.is_some() => self.end_input(),
+                status = child.wait() => return status,
             }
         }
-        self.emit(events::exited(exit_code(child.wait().await)));
     }
 
-    /// Handles the result of one read from stdout. Returns whether stdout is still open.
-    async fn on_read(&mut self, line: io::Result<Option<String>>) -> bool {
-        match line {
-            Ok(Some(line)) => {
-                self.on_line(&line).await.unwrap_or_else(log_io_error);
-                true
+    /// Handles the lines left in the pipe after `claude` exited, for at most
+    /// [`STDOUT_DRAIN_LIMIT`].
+    async fn drain(&mut self, lines: &mut StdoutLines) {
+        let drained = timeout(STDOUT_DRAIN_LIMIT, async {
+            while let Some(line) = lines.next().await {
+                self.handle_line(&line).await;
             }
-            Ok(None) => false,
-            Err(error) => {
-                log_io_error(error);
-                false
-            }
+        });
+        if drained.await.is_err() {
+            lines.close();
         }
+    }
+
+    /// Handles one line and logs a failed answer, which the session survives.
+    async fn handle_line(&mut self, line: &str) {
+        self.on_line(line).await.unwrap_or_else(log_io_error);
     }
 
     /// Answers one message where the control protocol needs it, then emits its events.
@@ -225,18 +337,22 @@ impl Connection {
         self.send_prompt().await
     }
 
-    /// Leaves `can_use_tool` to whoever answers the `permission_request` event, and rejects
-    /// every other subtype, which this adapter does not support.
+    /// Denies `can_use_tool` with a message, because no client can answer permission requests
+    /// yet, and rejects every other subtype, which this adapter does not support.
     async fn on_control_request(&mut self, raw: &Value) -> io::Result<()> {
-        let subtype = str_at(raw, "/request/subtype");
-        if subtype == "can_use_tool" {
-            return Ok(());
-        }
-        let response = json!({
-            "subtype": "error",
-            "request_id": str_at(raw, "/request_id"),
-            "error": format!("Unsupported control request subtype: {subtype}"),
-        });
+        let request_id = str_at(raw, "/request_id");
+        let response = match str_at(raw, "/request/subtype") {
+            "can_use_tool" => json!({
+                "subtype": "success",
+                "request_id": request_id,
+                "response": { "behavior": "deny", "message": PERMISSION_DENIED_MESSAGE },
+            }),
+            subtype => json!({
+                "subtype": "error",
+                "request_id": request_id,
+                "error": format!("Unsupported control request subtype: {subtype}"),
+            }),
+        };
         self.write(&json!({ "type": "control_response", "response": response }))
             .await
     }
@@ -318,7 +434,8 @@ fn log_io_error(error: impl Display) {
     eprintln!("claude session I/O failed: {error}");
 }
 
-/// A random number for request ids, as the SDK's `os.urandom(4)`.
+/// A number for request ids, in place of the SDK's `os.urandom(4)`. It comes from the standard
+/// library's hasher seed, not from a secure random source: request ids only need to differ.
 fn random_u32() -> u32 {
     RandomState::new().hash_one(()) as u32
 }
@@ -336,6 +453,15 @@ mod tests {
 
     fn fake_claude() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_claude.sh")
+    }
+
+    /// Writes a shell script that stands in for `claude` and makes it executable.
+    fn script(folder: &Path, body: &str) -> PathBuf {
+        let path = folder.join("claude.sh");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        path
     }
 
     fn project_folder(name: &str) -> PathBuf {
@@ -391,8 +517,12 @@ mod tests {
 
         assert!(matches!(kinds[0], SessionEventKind::Other));
         assert!(matches!(kinds[1], SessionEventKind::Started { .. }));
-        assert!(matches!(kinds[2], SessionEventKind::Message { .. }));
-        assert!(matches!(kinds[3], SessionEventKind::Usage { .. }));
+        assert!(matches!(
+            kinds[2],
+            SessionEventKind::PermissionRequest { .. }
+        ));
+        assert!(matches!(kinds[3], SessionEventKind::Message { .. }));
+        assert!(matches!(kinds[4], SessionEventKind::Usage { .. }));
         assert_eq!(
             next_kind(&mut events).await,
             SessionEventKind::Exited { exit_code: Some(0) }
@@ -401,6 +531,69 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(folder.join("prompt.json")).unwrap())
                 .unwrap();
         assert_eq!(prompt["message"]["content"], "hi");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn permission_requests_are_denied_until_a_client_can_answer() {
+        let folder = project_folder("permission");
+        let (sender, _events) = mpsc::unbounded_channel();
+        let session =
+            ClaudeSession::start_cli(&fake_claude(), &folder, "hi".to_string(), sender).unwrap();
+
+        wait_until(|| folder.join("permission.json").exists()).await;
+        session.stop().await;
+
+        let answer: Value =
+            serde_json::from_str(&std::fs::read_to_string(folder.join("permission.json")).unwrap())
+                .unwrap();
+        assert_eq!(answer["response"]["request_id"], "perm-1");
+        assert_eq!(answer["response"]["response"]["behavior"], "deny");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn exited_arrives_while_a_child_keeps_stdout_open() {
+        let folder = project_folder("stdout-held");
+        let cli = script(&folder, "sleep 300 </dev/null &\necho $! > child\nexit 3");
+        let (sender, mut events) = mpsc::unbounded_channel();
+
+        let session = ClaudeSession::start_cli(&cli, &folder, "hi".to_string(), sender).unwrap();
+        let mut last = next_kind(&mut events).await;
+        while !matches!(last, SessionEventKind::Exited { .. }) {
+            last = next_kind(&mut events).await;
+        }
+
+        assert_eq!(last, SessionEventKind::Exited { exit_code: Some(3) });
+        let child: i32 = std::fs::read_to_string(folder.join("child"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        wait_until(|| !is_running(Pid::from_raw(child))).await;
+        drop(session);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_line_does_not_stop_reading() {
+        let folder = project_folder("utf8");
+        let cli = script(
+            &folder,
+            r#"printf '\377\n'
+echo '{"type":"system","subtype":"init","session_id":"s","model":"m"}'
+cat >/dev/null"#,
+        );
+        let (sender, mut events) = mpsc::unbounded_channel();
+
+        let session = ClaudeSession::start_cli(&cli, &folder, "hi".to_string(), sender).unwrap();
+        let mut kind = next_kind(&mut events).await;
+        while matches!(kind, SessionEventKind::Other) {
+            kind = next_kind(&mut events).await;
+        }
+        session.stop().await;
+
+        assert!(matches!(kind, SessionEventKind::Started { .. }));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

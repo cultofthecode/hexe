@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use hexe_shared::jsonrpc::{ErrorObject, INVALID_PARAMS};
 use hexe_shared::protocol::sessions::{
-    AGENT_START_FAILED, PROJECT_FOLDER_NOT_FOUND, SessionStartParams, SessionStartResult,
+    AGENT_START_FAILED, PROJECT_FOLDER_NOT_FOUND, SessionEvent, SessionStartParams,
+    SessionStartResult,
 };
 use tokio::sync::mpsc;
 
@@ -13,14 +14,13 @@ use super::state::Sessions;
 use crate::agents::ClaudeSession;
 
 /// Checks the project folder, starts Claude Code in it with the first message and keeps the
-/// session. The session's events are dropped as they arrive, because no client receives them
-/// yet.
+/// session until its agent exits.
 pub(super) async fn start(
     sessions: &Sessions,
     params: SessionStartParams,
 ) -> Result<SessionStartResult, ErrorObject> {
     let project = project_folder(&params.project_path).await?;
-    let (events, _) = mpsc::unbounded_channel();
+    let (events, received) = mpsc::unbounded_channel();
     let session = ClaudeSession::start(&project, params.prompt, events)
         .await
         .map_err(|error| {
@@ -30,8 +30,36 @@ pub(super) async fn start(
             )
         })?;
     let session_id = new_session_id();
-    sessions.insert(session_id.clone(), session);
+    keep(sessions, session_id.clone(), session).await?;
+    tokio::spawn(forget_when_exited(
+        sessions.clone(),
+        session_id.clone(),
+        received,
+    ));
     Ok(SessionStartResult { session_id })
+}
+
+/// Keeps the session, or stops it when the runner is stopping.
+async fn keep(sessions: &Sessions, id: String, session: ClaudeSession) -> Result<(), ErrorObject> {
+    let Err(session) = sessions.insert(id, session) else {
+        return Ok(());
+    };
+    session.stop().await;
+    Err(ErrorObject::new(
+        AGENT_START_FAILED,
+        "cannot start Claude Code: the runner is stopping",
+    ))
+}
+
+/// Drops the session's events as they arrive, because no client receives them yet, and forgets
+/// the session when its agent has exited and the events end.
+async fn forget_when_exited(
+    sessions: Sessions,
+    id: String,
+    mut events: mpsc::UnboundedReceiver<SessionEvent>,
+) {
+    while events.recv().await.is_some() {}
+    sessions.remove(&id);
 }
 
 /// The project folder at `path`. It must be absolute and must be an existing folder.
@@ -56,7 +84,9 @@ async fn project_folder(path: &str) -> Result<PathBuf, ErrorObject> {
     }
 }
 
-/// A new random session id of 32 hex digits.
+/// A new session id of 32 hex digits. It comes from the standard library's hasher seed, not from
+/// a secure random source: it only has to be unique within the runner and is no secret, because
+/// only the socket's owner can connect.
 fn new_session_id() -> String {
     let random = RandomState::new();
     format!("{:016x}{:016x}", random.hash_one(0), random.hash_one(1))

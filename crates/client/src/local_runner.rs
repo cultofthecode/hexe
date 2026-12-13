@@ -3,6 +3,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use nix::errno::Errno;
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::sleep;
@@ -11,10 +14,23 @@ const STARTUP_ATTEMPTS: u32 = 50;
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const GROUP_AND_OTHER_BITS: u32 = 0o077;
 
-/// A runner process started by the client. It is stopped when this value is dropped.
+/// A runner process started by the client. When this value is dropped, the runner gets SIGTERM:
+/// it then stops its agent sessions cleanly and exits on its own.
 #[derive(Debug)]
 pub struct LocalRunner {
-    _process: Child,
+    process: Child,
+}
+
+impl Drop for LocalRunner {
+    fn drop(&mut self) {
+        let Some(id) = self.process.id().and_then(|id| i32::try_from(id).ok()) else {
+            return;
+        };
+        match kill(Pid::from_raw(id), Signal::SIGTERM) {
+            Ok(()) | Err(Errno::ESRCH) => {}
+            Err(error) => eprintln!("cannot stop the local runner: {error}"),
+        }
+    }
 }
 
 /// Starts the local runner unless one already listens at `socket`, and waits until it accepts
@@ -25,7 +41,7 @@ pub async fn ensure_running(socket: &Path) -> io::Result<Option<LocalRunner>> {
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Err(error),
         Err(_) => {}
     }
-    let runner = LocalRunner { _process: spawn()? };
+    let runner = LocalRunner { process: spawn()? };
     wait_until_listening(socket).await?;
     Ok(Some(runner))
 }
@@ -75,15 +91,12 @@ pub fn socket_path() -> io::Result<PathBuf> {
 
 fn spawn() -> io::Result<Child> {
     let binary = runner_binary()?;
-    Command::new(&binary)
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("cannot start {}: {error}", binary.display()),
-            )
-        })
+    Command::new(&binary).spawn().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot start {}: {error}", binary.display()),
+        )
+    })
 }
 
 /// The `hexe-runner` binary is expected next to the client binary.

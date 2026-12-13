@@ -2,6 +2,7 @@
 //! Claude Agent SDK does.
 
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -49,7 +50,8 @@ const HOST_SESSION_VARIABLES: [&str; 17] = [
 ];
 
 /// Finds the installed `claude` binary like the Python SDK: first in each absolute `PATH`
-/// entry, then in the usual install locations. It checks files, so call it from
+/// entry, then in the usual install locations. Only executable files count, as with
+/// `shutil.which`. It checks files, so call it from
 /// `spawn_blocking`.
 ///
 /// # Errors
@@ -80,7 +82,7 @@ pub(super) fn claude_command(cli: &Path, project: &Path) -> Command {
         .env("PWD", project)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
     set_env_unless_present(&mut command, "CLAUDE_CODE_SDK_READS_SESSION_STATE", "1");
@@ -94,7 +96,7 @@ fn find_on_path() -> Option<PathBuf> {
     std::env::split_paths(&path)
         .filter(|directory| directory.is_absolute())
         .map(|directory| directory.join(CLI_NAME))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| is_executable(candidate))
 }
 
 /// The first `claude` binary in the install locations the Python SDK checks.
@@ -102,7 +104,7 @@ fn find_in_install_locations() -> Option<PathBuf> {
     let home = std::env::home_dir()?;
     install_locations(&home)
         .into_iter()
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| is_executable(candidate))
 }
 
 /// The install locations the Python SDK checks on macOS and Linux.
@@ -117,9 +119,49 @@ fn install_locations(home: &Path) -> [PathBuf; 6] {
     ]
 }
 
+/// Whether `path` is a file that someone may execute.
+fn is_executable(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
 /// Sets an environment variable for the child only if the user has not set it.
 fn set_env_unless_present(command: &mut Command, key: &str, value: &str) {
     if std::env::var_os(key).is_none() {
         command.env(key, value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_file(name: &str, mode: u32) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("hexe-command-test-{}-{name}", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    #[test]
+    fn is_executable_accepts_file_with_exec_bit() {
+        let path = temp_file("exec", 0o755);
+
+        assert!(is_executable(&path));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn is_executable_rejects_file_without_exec_bit() {
+        let path = temp_file("plain", 0o644);
+
+        assert!(!is_executable(&path));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn is_executable_rejects_folder() {
+        assert!(!is_executable(&std::env::temp_dir()));
     }
 }
