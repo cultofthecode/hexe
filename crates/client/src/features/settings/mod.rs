@@ -1,0 +1,49 @@
+//! The app's settings. They are saved in the user's config directory and changed in the settings
+//! dialog, which the button at the bottom of the module rail opens.
+
+mod store;
+mod view;
+
+use gpui::{AnyView, App, AppContext, BorrowAppContext, Global};
+
+use store::{Values, Writer};
+
+/// The current settings, a GPUI global, and the writer that saves them.
+#[derive(Debug)]
+struct Settings {
+    values: Values,
+    writer: Writer,
+}
+
+impl Global for Settings {}
+
+/// Loads the saved settings, or the defaults when there are none, and installs them.
+pub fn init(cx: &mut App) {
+    let (values, writer) = store::open();
+    cx.set_global(Settings { values, writer });
+}
+
+/// Whether Hexe Runner keeps running after the app closes.
+pub fn keep_runner_running(cx: &App) -> bool {
+    cx.global::<Settings>().values.keep_runner_running
+}
+
+/// Calls `on_change` with the current value each time the settings change.
+pub fn observe_keep_runner_running(cx: &mut App, on_change: impl Fn(bool, &mut App) + 'static) {
+    cx.observe_global::<Settings>(move |cx| on_change(keep_runner_running(cx), cx))
+        .detach();
+}
+
+/// The button for the bottom of the module rail. It opens the settings dialog.
+pub fn rail_button(cx: &mut App) -> AnyView {
+    cx.new(view::SettingsButton::new).into()
+}
+
+/// Changes whether Hexe Runner keeps running after the app closes, and saves it in the
+/// background.
+fn set_keep_runner_running(keep_running: bool, cx: &mut App) {
+    cx.update_global::<Settings, _>(|settings, _| {
+        settings.values.keep_runner_running = keep_running;
+        settings.writer.save(settings.values);
+    });
+}

@@ -3,11 +3,12 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use gpui::App;
-use hexe_shared::RUNNER_NAME;
+use hexe_shared::protocol::lifetime::{
+    LIFETIME_SET_KEEP_RUNNING, SetKeepRunningParams, SetKeepRunningResult,
+};
+use hexe_shared::{RUNNER_NAME, STOP_WHEN_UNUSED_FLAG};
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
@@ -15,30 +16,27 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::sleep;
 
+use crate::rpc::{CallError, Connection};
+
 const STARTUP_ATTEMPTS: u32 = 50;
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const GROUP_AND_OTHER_BITS: u32 = 0o077;
 const LOG_EXTENSION: &str = "log";
 
-/// How long the app waits at quit for the runner it started to stop its agent sessions and exit,
-/// before it kills the runner. Stopping a session takes the runner at most about 11 seconds (5 s
-/// for `claude` to exit after its stdin closes, 5 s after SIGTERM, then up to 1 s of reading).
+/// How long the client waits for a runner that did not start in time to stop its agent sessions
+/// and exit, before it kills the runner. Stopping a session takes the runner at most about 11
+/// seconds (5 s for `claude` to exit after its stdin closes, 5 s after SIGTERM, then up to 1 s of
+/// reading).
 const STOP_GRACE: Duration = Duration::from_secs(15);
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-/// A runner process started by the client. It leads a process group of its own, so the signals
-/// a terminal sends on Ctrl-C or hangup reach only the client, which then stops the runner in
-/// order. When this value is dropped, the runner gets SIGTERM: it then stops its agent sessions
-/// cleanly and exits on its own.
+/// A runner process the client started. It leads a process group of its own, so the signals a
+/// terminal sends on Ctrl-C or hangup reach only the client. Dropping this value leaves the
+/// runner running: once it listens, the runner decides on its own when to stop (see
+/// [`set_keep_running`]).
 #[derive(Debug)]
-pub struct LocalRunner {
+struct LocalRunner {
     process: Child,
-}
-
-impl Drop for LocalRunner {
-    fn drop(&mut self) {
-        self.signal(Signal::SIGTERM);
-    }
 }
 
 impl LocalRunner {
@@ -81,96 +79,44 @@ impl LocalRunner {
     }
 }
 
-/// Holds the runner the client started. The app stops it when it quits, also while the client is
-/// still waiting for it to listen or for its handshake, and a quit keeps a new one from starting.
-#[derive(Debug, Clone, Default)]
-pub struct StartedRunner(Arc<Mutex<Slot>>);
-
-/// The state behind a [`StartedRunner`].
-#[derive(Debug, Default)]
-struct Slot {
-    runner: Option<LocalRunner>,
-    quitting: bool,
-}
-
-impl StartedRunner {
-    /// An empty holder whose runner, once started, is stopped when the app quits.
-    pub fn stopped_on_quit(cx: &mut App) -> Self {
-        let started = Self::default();
-        let on_quit = started.clone();
-        cx.on_app_quit(move |_| {
-            on_quit.stop_for_quit(STOP_GRACE);
-            async {}
-        })
-        .detach();
-        started
-    }
-
-    /// Starts a runner with `spawn` and keeps it, unless the app is quitting. Both happen under
-    /// one lock, so a quit either finds the runner or keeps it from starting.
-    fn start(&self, spawn: impl FnOnce() -> io::Result<Child>) -> io::Result<()> {
-        let mut slot = self.lock();
-        if slot.quitting {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "the app is quitting",
-            ));
-        }
-        slot.runner = Some(LocalRunner { process: spawn()? });
-        Ok(())
-    }
-
-    /// Forgets the kept runner if it has already exited, for example because another runner
-    /// took the socket first. This is best-effort: a runner that exits a moment later stays
-    /// kept, which is harmless, because stopping it only signals that runner's own processes.
-    fn release_if_exited(&self) {
-        let mut slot = self.lock();
-        if slot.runner.as_mut().is_some_and(LocalRunner::has_exited) {
-            slot.runner = None;
-        }
-    }
-
-    /// Keeps any new runner from starting, then stops the kept runner.
-    fn stop_for_quit(&self, grace: Duration) {
-        self.lock().quitting = true;
-        self.stop(grace);
-    }
-
-    /// Stops the kept runner, if any. See [`LocalRunner::stop`]. It holds the lock until the runner
-    /// has stopped, so a quit during a stop waits for it instead of finding an empty holder.
-    fn stop(&self, grace: Duration) {
-        let mut slot = self.lock();
-        if let Some(mut runner) = slot.runner.take() {
-            runner.stop(grace);
-        }
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Slot> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// Starts the local runner unless one already listens at `socket`, keeps it in `started` and
-/// waits until it accepts connections. A runner that does not start in time is stopped again.
-pub async fn ensure_running(socket: &Path, started: &StartedRunner) -> io::Result<()> {
+/// Starts the local runner unless one already listens at `socket`, and waits until it accepts
+/// connections. A runner that does not start in time is stopped again. With `keep_running`
+/// off, the runner starts with [`STOP_WHEN_UNUSED_FLAG`], so it stops on its own when no client
+/// connects, also when the app ends before it connects.
+pub async fn ensure_running(socket: &Path, keep_running: bool) -> io::Result<()> {
     match connect(socket).await {
         Ok(_) => return Ok(()),
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Err(error),
         Err(_) => {}
     }
-    started.start(|| spawn(socket))?;
+    let runner = LocalRunner {
+        process: spawn(socket, keep_running)?,
+    };
     if let Err(error) = wait_until_listening(socket).await {
-        stop_off_the_runtime(started).await;
+        stop_off_the_runtime(runner).await;
         return Err(error);
     }
-    started.release_if_exited();
     Ok(())
 }
 
-/// Stops the kept runner on the blocking pool, so the wait does not hold up the runtime.
-async fn stop_off_the_runtime(started: &StartedRunner) {
-    let started = started.clone();
-    tokio::task::spawn_blocking(move || started.stop(STOP_GRACE))
+/// Tells the runner behind `connection` whether to keep running when no client is connected.
+/// The runner applies it when its last client disconnects, for example when the app closes.
+///
+/// # Errors
+///
+/// Fails like [`Connection::call`].
+pub async fn set_keep_running(
+    connection: &Connection,
+    keep_running: bool,
+) -> Result<(), CallError> {
+    let params = SetKeepRunningParams { keep_running };
+    let _: SetKeepRunningResult = connection.call(LIFETIME_SET_KEEP_RUNNING, params).await?;
+    Ok(())
+}
+
+/// Stops `runner` on the blocking pool, so the wait does not hold up the runtime.
+async fn stop_off_the_runtime(mut runner: LocalRunner) {
+    tokio::task::spawn_blocking(move || runner.stop(STOP_GRACE))
         .await
         .ok();
 }
@@ -220,11 +166,12 @@ pub fn socket_path() -> io::Result<PathBuf> {
 
 /// Starts the runner as the leader of a new process group. Its output goes to a log file next to
 /// `socket`, not to the terminal: a process outside the terminal's foreground group that writes
-/// to it can be stopped with SIGTTOU.
-fn spawn(socket: &Path) -> io::Result<Child> {
+/// to it can be stopped with SIGTTOU. Without `kill_on_drop`, the runner outlives the client.
+fn spawn(socket: &Path, keep_running: bool) -> io::Result<Child> {
     let binary = runner_binary()?;
     let log = File::create(socket.with_extension(LOG_EXTENSION))?;
     Command::new(&binary)
+        .args(runner_args(keep_running))
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
@@ -236,6 +183,15 @@ fn spawn(socket: &Path) -> io::Result<Child> {
                 format!("cannot start {}: {error}", binary.display()),
             )
         })
+}
+
+/// The runner's arguments: [`STOP_WHEN_UNUSED_FLAG`] unless it keeps running.
+fn runner_args(keep_running: bool) -> &'static [&'static str] {
+    if keep_running {
+        &[]
+    } else {
+        &[STOP_WHEN_UNUSED_FLAG]
+    }
 }
 
 /// The `hexe-runner` binary is expected next to the client binary.
@@ -288,11 +244,10 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let socket = dir.join(hexe_shared::RUNNER_SOCKET_FILE);
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let started = StartedRunner::default();
 
-        ensure_running(&socket, &started).await.unwrap();
+        let result = ensure_running(&socket, false).await;
 
-        assert!(started.lock().runner.is_none());
+        assert!(result.is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -339,59 +294,14 @@ mod tests {
         assert!(eventually_gone(child).await);
     }
 
-    #[tokio::test]
-    async fn start_after_quit_spawns_nothing() {
-        let started = StartedRunner::default();
-        started.stop_for_quit(Duration::ZERO);
-
-        let result = started.start(|| panic!("a runner was spawned after quit"));
-
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
-    }
-
-    #[tokio::test]
-    async fn release_if_exited_forgets_a_runner_that_already_exited() {
-        let started = StartedRunner::default();
-        started.start(|| Ok(spawn_group("exit 0"))).unwrap();
-        while !started.lock().runner.as_mut().unwrap().has_exited() {
-            sleep(Duration::from_millis(10)).await;
-        }
-
-        started.release_if_exited();
-
-        assert!(started.lock().runner.is_none());
+    #[test]
+    fn runner_that_keeps_running_starts_without_arguments() {
+        assert!(runner_args(true).is_empty());
     }
 
     #[test]
-    fn quit_during_a_stop_waits_for_it() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let started = StartedRunner::default();
-        runtime.block_on(async {
-            let mut process = spawn_group("trap '' TERM; echo ready; sleep 30");
-            first_line(&mut process).await;
-            started.start(|| Ok(process)).unwrap();
-        });
-        let stopping = started.clone();
-        let grace = Duration::from_millis(300);
-        let stop = std::thread::spawn(move || stopping.stop(grace));
-        wait_until_locked(&started);
-        let begin = Instant::now();
-
-        started.stop_for_quit(Duration::ZERO);
-
-        assert!(begin.elapsed() >= grace / 2);
-        stop.join().unwrap();
-    }
-
-    /// Waits until another thread holds the lock of `started`, for at most two seconds.
-    fn wait_until_locked(started: &StartedRunner) {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while started.0.try_lock().is_ok() && Instant::now() < deadline {
-            std::thread::yield_now();
-        }
+    fn runner_that_does_not_keep_running_stops_when_unused() {
+        assert_eq!(runner_args(false), [STOP_WHEN_UNUSED_FLAG]);
     }
 
     /// Whether the process `pid` is gone within two seconds.

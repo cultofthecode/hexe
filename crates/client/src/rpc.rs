@@ -9,7 +9,7 @@ use std::future::Future;
 use std::time::Duration;
 use std::{fmt, io, thread};
 
-use gpui::{App, AppContext, Entity, Global, SharedString};
+use gpui::{App, AppContext, Context, Entity, Global, SharedString};
 use hexe_shared::jsonrpc::{ErrorObject, Request, RequestId, Response};
 use hexe_shared::protocol::{INITIALIZE, InitializeParams, InitializeResult, PROTOCOL_VERSION};
 use hexe_shared::{APP_NAME, RUNNER_NAME};
@@ -21,7 +21,7 @@ use tokio::net::UnixStream;
 use tokio::runtime::{Builder, Handle};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::local_runner::{self, StartedRunner};
+use crate::local_runner;
 
 /// How long the client waits for the runner to answer `initialize`.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -95,15 +95,18 @@ pub struct Endpoint {
     name: SharedString,
     status: EndpointStatus,
     connection: Option<Connection>,
+    keep_running: bool,
 }
 
 impl Endpoint {
-    /// The local runner. Starts it when none is running and connects to it in the background. A
-    /// runner the client started is stopped when the app quits.
-    pub fn local_runner(cx: &mut App) -> Entity<Self> {
-        let endpoint = cx.new(|_| Self::connecting(RUNNER_NAME));
-        let started = StartedRunner::stopped_on_quit(cx);
-        let connecting = cx.global::<Runtime>().spawn(connect_local_runner(started));
+    /// The local runner. Starts it when none is running and connects to it in the background.
+    /// `keep_running` says whether the runner keeps running when no client is connected, for
+    /// example after the app closes. The runner learns it once connected.
+    pub fn local_runner(keep_running: bool, cx: &mut App) -> Entity<Self> {
+        let endpoint = cx.new(|_| Self::connecting(RUNNER_NAME, keep_running));
+        let connecting = cx
+            .global::<Runtime>()
+            .spawn(connect_local_runner(keep_running));
         let target = endpoint.clone();
         cx.spawn(async move |cx| {
             let outcome = connecting.await.unwrap_or_else(|_| Err(runtime_stopped()));
@@ -129,12 +132,35 @@ impl Endpoint {
         self.connection.as_ref()
     }
 
+    /// Changes whether the runner keeps running when no client is connected, and tells the
+    /// runner if it is connected. The runner applies it when its last client disconnects.
+    pub fn set_keep_running(&mut self, keep_running: bool, cx: &mut Context<Self>) {
+        self.keep_running = keep_running;
+        self.send_keep_running(cx);
+    }
+
+    /// Tells the connected runner whether to keep running. A failure is only logged: the runner
+    /// then keeps its previous setting.
+    fn send_keep_running(&self, cx: &mut App) {
+        let Some(connection) = self.connection.clone() else {
+            return;
+        };
+        let keep_running = self.keep_running;
+        cx.spawn(async move |_| {
+            if let Err(error) = local_runner::set_keep_running(&connection, keep_running).await {
+                eprintln!("cannot tell {RUNNER_NAME} whether to keep running: {error}");
+            }
+        })
+        .detach();
+    }
+
     /// A new endpoint that is not connected yet.
-    fn connecting(name: impl Into<SharedString>) -> Self {
+    fn connecting(name: impl Into<SharedString>, keep_running: bool) -> Self {
         Self {
             name: name.into(),
             status: EndpointStatus::Connecting,
             connection: None,
+            keep_running,
         }
     }
 
@@ -151,11 +177,11 @@ impl Endpoint {
     }
 }
 
-/// Starts the local runner if needed, keeping it in `started`, connects to it and performs the
-/// handshake. Runs on the [`Runtime`].
-async fn connect_local_runner(started: StartedRunner) -> io::Result<Connection> {
+/// Starts the local runner if needed, connects to it and performs the handshake. Runs on the
+/// [`Runtime`].
+async fn connect_local_runner(keep_running: bool) -> io::Result<Connection> {
     let socket = local_runner::socket_path()?;
-    local_runner::ensure_running(&socket, &started).await?;
+    local_runner::ensure_running(&socket, keep_running).await?;
     let connection = Connection::open(local_runner::connect(&socket).await?);
     handshake(&connection).await?;
     Ok(connection)
@@ -174,7 +200,8 @@ async fn handshake(connection: &Connection) -> io::Result<InitializeResult> {
         .map_err(io::Error::other)
 }
 
-/// Shows the outcome of connecting to the local runner on `endpoint`.
+/// Shows the outcome of connecting to the local runner on `endpoint`, and tells a connected
+/// runner whether to keep running.
 fn apply_local_runner(outcome: io::Result<Connection>, endpoint: Entity<Endpoint>, cx: &mut App) {
     let connection = match outcome {
         Ok(connection) => connection,
@@ -183,7 +210,11 @@ fn apply_local_runner(outcome: io::Result<Connection>, endpoint: Entity<Endpoint
         }
     };
     watch_for_close(endpoint.clone(), connection.clone(), cx);
-    update_endpoint(&endpoint, cx, |endpoint| endpoint.connected(connection));
+    endpoint.update(cx, |endpoint, cx| {
+        endpoint.connected(connection);
+        endpoint.send_keep_running(cx);
+        cx.notify();
+    });
 }
 
 /// Marks `endpoint` as failed when the endpoint closes `connection`.
@@ -620,7 +651,7 @@ mod tests {
             })
             .blocking_recv()
             .unwrap();
-        let mut endpoint = Endpoint::connecting(RUNNER_NAME);
+        let mut endpoint = Endpoint::connecting(RUNNER_NAME, false);
         endpoint.connected(connection);
 
         endpoint.failed("gone");

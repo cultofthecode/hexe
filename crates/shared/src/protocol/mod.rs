@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod lifetime;
 pub mod sessions;
 
 /// Version of the Hexe Code protocol. Bump it on breaking changes.
