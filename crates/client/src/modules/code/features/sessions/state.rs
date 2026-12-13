@@ -1,19 +1,19 @@
-//! What the sessions slice shows: the started sessions, a start in progress and the last error.
+//! What the sessions slice shows: the started sessions, the start in progress and the last error.
 
 use std::path::Path;
 use std::time::Duration;
 
 use gpui::SharedString;
-use hexe_shared::RUNNER_NAME;
 use hexe_shared::protocol::sessions::{SessionStartParams, SessionStartResult};
 
 use super::handler::StartError;
 
-/// How long a start holds the Start button. After that the button works again, and the start
-/// still lists its session if the runner answers later.
-pub const START_PATIENCE: Duration = Duration::from_secs(30);
+/// How long a start runs before the form says that the runner is slow. The start keeps the Start
+/// button off until the runner answers, because the runner handles one request per connection at a
+/// time: a second start would only queue behind it and could start the same session twice.
+pub const SLOW_START_AFTER: Duration = Duration::from_secs(30);
 
-/// Identifies one start, so a late answer ends only the start it belongs to.
+/// Identifies one start, so the slow-start timer of an earlier start cannot mark a later one.
 pub type StartId = u64;
 
 /// A session the runner started, as the sidebar lists it.
@@ -37,72 +37,67 @@ impl SessionSummary {
     }
 }
 
-/// The state of the sessions slice, shared by the new-session form and the session list.
+/// The state of the sessions slice, shared by the new-session form and the session list. At most
+/// one start runs at a time.
 #[derive(Debug, Default)]
 pub struct SessionsState {
     /// The started sessions, newest first.
     pub sessions: Vec<SessionSummary>,
-    /// Why the last start failed, if it did.
+    /// Why the last start, or the folder dialog, failed, if it did.
     pub error: Option<SharedString>,
-    /// The start that holds the Start button, if one does.
-    waiting_for: Option<StartId>,
+    /// The start that waits for the runner, if one does.
+    starting: Option<StartId>,
     /// The id of the latest start.
     last_start: StartId,
+    /// The start in progress has run longer than [`SLOW_START_AFTER`].
+    is_slow: bool,
 }
 
 impl SessionsState {
-    /// Whether a start holds the Start button.
+    /// Whether a start waits for the runner. The Start button stays off while it does.
     pub fn is_starting(&self) -> bool {
-        self.waiting_for.is_some()
+        self.starting.is_some()
     }
 
-    /// Begins a start that holds the Start button, and clears the last error. Returns `None`,
-    /// and changes nothing, while another start holds the button.
+    /// Whether the start in progress has run longer than [`SLOW_START_AFTER`].
+    pub fn is_slow(&self) -> bool {
+        self.is_slow
+    }
+
+    /// Begins a start and clears the last error. Returns `None`, and changes nothing, while
+    /// another start waits for the runner.
     pub fn begin_start(&mut self) -> Option<StartId> {
         if self.is_starting() {
             return None;
         }
         self.last_start += 1;
-        self.waiting_for = Some(self.last_start);
+        self.starting = Some(self.last_start);
         self.error = None;
         Some(self.last_start)
     }
 
-    /// Frees the Start button from `start` after [`START_PATIENCE`], and says that its session
-    /// shows once the runner answers. Does nothing when `start` has already ended.
-    pub fn stop_waiting(&mut self, start: StartId) {
-        if self.waiting_for != Some(start) {
-            return;
+    /// Marks `start` as slow after [`SLOW_START_AFTER`]. Does nothing when `start` has
+    /// already ended.
+    pub fn mark_slow(&mut self, start: StartId) {
+        if self.starting == Some(start) {
+            self.is_slow = true;
         }
-        self.waiting_for = None;
-        self.show_error(format!(
-            "{RUNNER_NAME} has not answered for {} seconds. If the session starts, it shows in the sidebar.",
-            START_PATIENCE.as_secs()
-        ));
     }
 
-    /// Ends `start`: lists the started session, or keeps the error to show it. A late answer
-    /// is listed too.
+    /// Ends `start`: lists the started session, or keeps the error to show it.
     pub fn apply_start_result(
         &mut self,
         start: StartId,
         params: SessionStartParams,
         result: Result<SessionStartResult, StartError>,
     ) {
-        if self.waiting_for == Some(start) {
-            self.waiting_for = None;
+        if self.starting == Some(start) {
+            self.starting = None;
+            self.is_slow = false;
         }
         match result {
-            Ok(started) => self.list_started(summary(started, params)),
+            Ok(started) => self.sessions.insert(0, summary(started, params)),
             Err(error) => self.show_error(error),
-        }
-    }
-
-    /// Lists `session` first. Clears the notice of a late start when no start holds the button.
-    fn list_started(&mut self, session: SessionSummary) {
-        self.sessions.insert(0, session);
-        if !self.is_starting() {
-            self.error = None;
         }
     }
 
@@ -195,52 +190,44 @@ mod tests {
     }
 
     #[test]
-    fn stop_waiting_frees_the_button_and_says_so() {
+    fn mark_slow_keeps_the_start_waiting() {
         let mut state = SessionsState::default();
         let start = state.begin_start().unwrap();
 
-        state.stop_waiting(start);
+        state.mark_slow(start);
 
-        assert!(!state.is_starting());
-        assert!(state.error.is_some());
-    }
-
-    #[test]
-    fn stop_waiting_after_the_answer_changes_nothing() {
-        let mut state = SessionsState::default();
-        let start = state.begin_start().unwrap();
-        state.apply_start_result(start, params("first"), started("s1"));
-
-        state.stop_waiting(start);
-
+        assert!(state.is_slow());
+        assert!(state.is_starting());
+        assert_eq!(state.begin_start(), None);
         assert_eq!(state.error, None);
     }
 
     #[test]
-    fn a_late_answer_is_listed_and_does_not_end_the_next_start() {
+    fn a_slow_start_that_answers_is_listed_and_no_longer_slow() {
         let mut state = SessionsState::default();
-        let slow = state.begin_start().unwrap();
-        state.stop_waiting(slow);
-        let next = state.begin_start().unwrap();
+        let start = state.begin_start().unwrap();
+        state.mark_slow(start);
 
-        state.apply_start_result(slow, params("slow"), started("s1"));
+        state.apply_start_result(start, params("slow"), started("s1"));
 
         assert_eq!(state.sessions[0].id, "s1");
-        assert!(state.is_starting());
-        state.apply_start_result(next, params("next"), started("s2"));
+        assert!(!state.is_slow());
         assert!(!state.is_starting());
     }
 
     #[test]
-    fn a_late_answer_clears_the_waiting_notice() {
+    fn the_timer_of_an_earlier_start_does_not_mark_a_later_one() {
         let mut state = SessionsState::default();
-        let slow = state.begin_start().unwrap();
-        state.stop_waiting(slow);
+        let first = state.begin_start().unwrap();
+        state.apply_start_result(first, params("first"), started("s1"));
+        let second = state.begin_start().unwrap();
 
-        state.apply_start_result(slow, params("slow"), started("s1"));
+        state.mark_slow(first);
 
-        assert_eq!(state.error, None);
-        assert_eq!(state.sessions.len(), 1);
+        assert!(!state.is_slow());
+        assert!(state.is_starting());
+        state.apply_start_result(second, params("second"), started("s2"));
+        assert!(!state.is_starting());
     }
 
     #[test]

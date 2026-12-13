@@ -6,12 +6,13 @@ use gpui::{
     Action, App, ClickEvent, Context, Entity, FocusHandle, FontWeight, IntoElement,
     PathPromptOptions, Pixels, Render, SharedString, Window, div, prelude::*, px,
 };
+use hexe_shared::RUNNER_NAME;
 use hexe_shared::protocol::sessions::SessionStartParams;
 use rustcn::prelude::*;
 
 use super::actions::{ChooseProjectFolder, StartSession};
 use super::handler;
-use super::state::{START_PATIENCE, SessionSummary, SessionsState, StartId};
+use super::state::{SLOW_START_AFTER, SessionSummary, SessionsState, StartId};
 use crate::rpc::Endpoint;
 
 /// The widest the new-session form gets.
@@ -56,7 +57,7 @@ impl NewSessionView {
         };
         if let Some(start) = self.update_state(cx, SessionsState::begin_start) {
             self.start_in_background(start, params, cx);
-            self.stop_waiting_after_patience(start, cx);
+            self.mark_slow_after_a_while(start, cx);
         }
     }
 
@@ -68,7 +69,7 @@ impl NewSessionView {
     }
 
     /// Asks the runner to start the session with `params` and shows the outcome when it
-    /// answers, even after [`START_PATIENCE`].
+    /// answers, however long that takes.
     fn start_in_background(
         &self,
         start: StartId,
@@ -89,15 +90,14 @@ impl NewSessionView {
         .detach();
     }
 
-    /// Frees the Start button from `start` if the runner has not answered after
-    /// [`START_PATIENCE`].
-    fn stop_waiting_after_patience(&self, start: StartId, cx: &mut Context<Self>) {
+    /// Says that the runner is slow if it has not answered `start` after [`SLOW_START_AFTER`].
+    fn mark_slow_after_a_while(&self, start: StartId, cx: &mut Context<Self>) {
         let state = self.state.clone();
         cx.spawn(async move |_, cx| {
-            cx.background_executor().timer(START_PATIENCE).await;
+            cx.background_executor().timer(SLOW_START_AFTER).await;
             state
                 .update(cx, |state, cx| {
-                    state.stop_waiting(start);
+                    state.mark_slow(start);
                     cx.notify();
                 })
                 .ok();
@@ -247,6 +247,17 @@ fn show_error(state: &Entity<SessionsState>, message: String, cx: &mut App) {
     });
 }
 
+/// The notice that the runner has not answered the start yet, and why Start stays off.
+fn slow_start_alert() -> impl IntoElement {
+    Alert::new()
+        .icon(Icon::new(IconName::Clock))
+        .title(format!("Still waiting for {RUNNER_NAME}"))
+        .description(format!(
+            "{RUNNER_NAME} has not answered for {} seconds. The session shows in the sidebar once it starts. Start stays off until then, because a new start would wait behind this one and could start the same session twice.",
+            SLOW_START_AFTER.as_secs()
+        ))
+}
+
 /// The alert that says why the session did not start.
 fn error_alert(error: SharedString) -> impl IntoElement {
     Alert::new()
@@ -259,7 +270,8 @@ fn error_alert(error: SharedString) -> impl IntoElement {
 impl Render for NewSessionView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
-        let (is_starting, error) = (state.is_starting(), state.error.clone());
+        let (is_starting, is_slow, error) =
+            (state.is_starting(), state.is_slow(), state.error.clone());
         let theme = cx.theme();
         div()
             .track_focus(&self.focus_handle)
@@ -289,6 +301,7 @@ impl Render for NewSessionView {
                             .child(self.project_path_field())
                             .child(self.prompt_field()),
                     )
+                    .children(is_slow.then(slow_start_alert))
                     .children(error.map(error_alert))
                     .child(div().flex().child(self.start_button(is_starting))),
             )
