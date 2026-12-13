@@ -3,12 +3,11 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 use serde::{Deserialize, Serialize};
 
 const SETTINGS_FILE: &str = "settings.json";
-const TEMP_EXTENSION: &str = "json.tmp";
 
 /// The saved settings. A setting missing from the file has its default value.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,35 +17,56 @@ pub(super) struct Values {
 }
 
 /// Saves settings on a thread of its own, one after the other in the order they changed, so the
-/// file always ends with the last change.
+/// file always ends with the last change. [`Writer::flush`] waits for the saves still queued.
 #[derive(Debug)]
 pub(super) struct Writer {
-    changes: mpsc::Sender<Values>,
+    changes: Option<mpsc::Sender<Values>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Writer {
     /// Starts the thread that saves settings to `path`.
     fn start(path: PathBuf) -> Self {
         let (changes, received) = mpsc::channel();
-        let started = thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("hexe-settings".into())
-            .spawn(move || save_each(&path, received));
-        if let Err(error) = started {
-            eprintln!("cannot start saving settings: {error}");
+            .spawn(move || save_each(&path, received))
+            .inspect_err(|error| eprintln!("cannot start saving settings: {error}"))
+            .ok();
+        Self {
+            changes: Some(changes),
+            thread,
         }
-        Self { changes }
     }
 
     /// A writer that saves nothing, for when the settings file cannot be found.
     fn without_file() -> Self {
-        let (changes, _) = mpsc::channel();
-        Self { changes }
+        Self {
+            changes: None,
+            thread: None,
+        }
     }
 
     /// Saves `values` in the background.
     pub(super) fn save(&self, values: Values) {
-        if self.changes.send(values).is_err() {
-            eprintln!("cannot save settings: no settings file");
+        let sent = self
+            .changes
+            .as_ref()
+            .is_some_and(|changes| changes.send(values).is_ok());
+        if !sent {
+            eprintln!("cannot save settings: the settings file is not available");
+        }
+    }
+
+    /// Takes no more changes and waits until every queued change is saved. Blocks the calling
+    /// thread, so the app calls it once, when it quits.
+    pub(super) fn flush(&mut self) {
+        self.changes = None;
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        if thread.join().is_err() {
+            eprintln!("saving settings failed");
         }
     }
 }
@@ -96,10 +116,16 @@ fn save(path: &Path, values: Values) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let temp = path.with_extension(TEMP_EXTENSION);
+    let temp = temp_path(path);
     let text = serde_json::to_string_pretty(&values).map_err(io::Error::other)?;
     std::fs::write(&temp, text + "\n")?;
     std::fs::rename(&temp, path)
+}
+
+/// A temporary file next to `path` that only this process writes, so two app instances that
+/// save at the same time never rename each other's half-written file.
+fn temp_path(path: &Path) -> PathBuf {
+    path.with_extension(format!("json.{}.tmp", std::process::id()))
 }
 
 /// The settings file in the user's config directory.
@@ -161,6 +187,36 @@ mod tests {
 
         assert_eq!(load(&path).unwrap(), values);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn flush_waits_until_the_last_change_is_saved() {
+        let dir = temp_dir_path("flushed");
+        let path = dir.join(SETTINGS_FILE);
+        let mut writer = Writer::start(path.clone());
+        let last = Values {
+            keep_runner_running: true,
+        };
+        writer.save(Values::default());
+        writer.save(last);
+
+        writer.flush();
+
+        assert_eq!(load(&path).unwrap(), last);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn temp_path_belongs_to_this_process() {
+        let path = Path::new("/config/settings.json");
+
+        let temp = temp_path(path);
+
+        assert_eq!(temp.parent(), path.parent());
+        assert!(
+            temp.to_string_lossy()
+                .contains(&std::process::id().to_string())
+        );
     }
 
     #[test]

@@ -9,23 +9,23 @@ use hexe_shared::protocol::{
 };
 use serde_json::Value;
 
-use crate::features::lifetime::{self, Lifetime};
+use crate::features::lifetime::{self, Connected};
 use crate::features::sessions::{self, Sessions};
 
 /// Turns one incoming JSON-RPC message into the serialized response.
-pub async fn handle_text(text: &str, sessions: &Sessions, lifetime: &Lifetime) -> String {
+pub async fn handle_text(text: &str, sessions: &Sessions, connected: &Connected) -> String {
     let response = match serde_json::from_str::<Request>(text) {
-        Ok(request) => dispatch(request, sessions, lifetime).await,
+        Ok(request) => dispatch(request, sessions, connected).await,
         Err(error) => Response::new(None, Err(ErrorObject::new(PARSE_ERROR, error.to_string()))),
     };
     serde_json::to_string(&response).expect("JSON-RPC responses always serialize")
 }
 
-async fn dispatch(request: Request, sessions: &Sessions, lifetime: &Lifetime) -> Response {
+async fn dispatch(request: Request, sessions: &Sessions, connected: &Connected) -> Response {
     let result = match request.method.as_str() {
         INITIALIZE => initialize(request.params),
         SESSION_START => sessions::start(sessions, request.params).await,
-        LIFETIME_SET_KEEP_RUNNING => lifetime::set_keep_running(lifetime, request.params),
+        LIFETIME_SET_KEEP_RUNNING => lifetime::set_keep_running(connected, request.params),
         method => Err(ErrorObject::new(
             METHOD_NOT_FOUND,
             format!("unknown method: {method}"),

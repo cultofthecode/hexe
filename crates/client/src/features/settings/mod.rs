@@ -17,10 +17,16 @@ struct Settings {
 
 impl Global for Settings {}
 
-/// Loads the saved settings, or the defaults when there are none, and installs them.
+/// Loads the saved settings, or the defaults when there are none, and installs them. When the app
+/// quits, it waits until the last change is saved.
 pub fn init(cx: &mut App) {
     let (values, writer) = store::open();
     cx.set_global(Settings { values, writer });
+    cx.on_app_quit(|cx| {
+        cx.global_mut::<Settings>().writer.flush();
+        async {}
+    })
+    .detach();
 }
 
 /// Whether Hexe Runner keeps running after the app closes.

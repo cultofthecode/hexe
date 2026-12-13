@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::Path;
 use std::time::Duration;
 use std::{fmt, io, thread};
 
@@ -113,6 +114,7 @@ impl Endpoint {
             cx.update(|cx| apply_local_runner(outcome, target, cx)).ok();
         })
         .detach();
+        send_keep_running_on_quit(&endpoint, cx);
         endpoint
     }
 
@@ -139,19 +141,23 @@ impl Endpoint {
         self.send_keep_running(cx);
     }
 
-    /// Tells the connected runner whether to keep running. A failure is only logged: the runner
-    /// then keeps its previous setting.
+    /// Tells the connected runner whether to keep running, in the background.
     fn send_keep_running(&self, cx: &mut App) {
-        let Some(connection) = self.connection.clone() else {
-            return;
-        };
+        if let Some(call) = self.keep_running_call() {
+            cx.spawn(async move |_| call.await).detach();
+        }
+    }
+
+    /// The call that tells the connected runner whether to keep running, or `None` when no
+    /// runner is connected. A failure is only logged: the runner then keeps its previous setting.
+    fn keep_running_call(&self) -> Option<impl Future<Output = ()> + use<>> {
+        let connection = self.connection.clone()?;
         let keep_running = self.keep_running;
-        cx.spawn(async move |_| {
+        Some(async move {
             if let Err(error) = local_runner::set_keep_running(&connection, keep_running).await {
                 eprintln!("cannot tell {RUNNER_NAME} whether to keep running: {error}");
             }
         })
-        .detach();
     }
 
     /// A new endpoint that is not connected yet.
@@ -177,14 +183,56 @@ impl Endpoint {
     }
 }
 
+/// Sends the current `keepRunning` value again when the app quits, and waits for the answer, so
+/// a change made just before the quit is not lost with a background task that never ran.
+fn send_keep_running_on_quit(endpoint: &Entity<Endpoint>, cx: &mut App) {
+    let endpoint = endpoint.downgrade();
+    cx.on_app_quit(move |cx| {
+        let call = endpoint
+            .upgrade()
+            .and_then(|endpoint| endpoint.read(cx).keep_running_call());
+        async move {
+            if let Some(call) = call {
+                call.await;
+            }
+        }
+    })
+    .detach();
+}
+
 /// Starts the local runner if needed, connects to it and performs the handshake. Runs on the
 /// [`Runtime`].
 async fn connect_local_runner(keep_running: bool) -> io::Result<Connection> {
     let socket = local_runner::socket_path()?;
-    local_runner::ensure_running(&socket, keep_running).await?;
-    let connection = Connection::open(local_runner::connect(&socket).await?);
+    connect_with_retry(&socket, keep_running).await
+}
+
+/// Connects to the runner at `socket`, and tries once more after a failure that a new runner can
+/// fix. A runner that stops because it was unused can accept the probe of
+/// [`local_runner::ensure_running`] and then close before the handshake. The second try finds
+/// no runner and starts a new one.
+async fn connect_with_retry(socket: &Path, keep_running: bool) -> io::Result<Connection> {
+    match connect_once(socket, keep_running).await {
+        Err(error) if is_worth_retrying(&error) => connect_once(socket, keep_running).await,
+        outcome => outcome,
+    }
+}
+
+/// Starts the runner at `socket` if needed, connects to it and performs the handshake.
+async fn connect_once(socket: &Path, keep_running: bool) -> io::Result<Connection> {
+    local_runner::ensure_running(socket, keep_running).await?;
+    let connection = Connection::open(local_runner::connect(socket).await?);
     handshake(&connection).await?;
     Ok(connection)
+}
+
+/// Whether a second try can succeed: not when the socket's directory is unsafe, and not after a
+/// timeout, which would only make the user wait twice as long.
+fn is_worth_retrying(error: &io::Error) -> bool {
+    !matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::TimedOut
+    )
 }
 
 /// Performs the `initialize` handshake, giving up after [`HANDSHAKE_TIMEOUT`].
@@ -432,6 +480,8 @@ mod tests {
     use tokio::io::Lines;
     use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     /// The endpoint side of a connection: reads requests and writes responses.
@@ -628,6 +678,54 @@ mod tests {
                 .expect("the call hung after a failed write");
 
         assert!(matches!(result, Err(CallError::Closed)));
+    }
+
+    /// A runner that is stopping: it lets the probe in, closes the next connection before the
+    /// handshake, and a new runner then answers on the same path.
+    fn runner_replaced_after_the_probe(socket: &Path) -> thread::JoinHandle<()> {
+        let stopping = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        let socket = socket.to_owned();
+        thread::spawn(move || {
+            drop(stopping.accept().unwrap());
+            let closed_early = stopping.accept().unwrap();
+            std::fs::remove_file(&socket).unwrap();
+            let replacement = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            drop(closed_early);
+            drop(stopping);
+            drop(replacement.accept().unwrap());
+            answer_initialize(replacement.accept().unwrap().0);
+        })
+    }
+
+    /// Reads the `initialize` request on `stream` and answers it.
+    fn answer_initialize(stream: std::os::unix::net::UnixStream) {
+        use std::io::{BufRead, Write};
+        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let request: Request = serde_json::from_str(&line).unwrap();
+        let result = InitializeResult {
+            protocol_version: PROTOCOL_VERSION,
+            server_name: RUNNER_NAME.into(),
+        };
+        let response = Response::new(Some(request.id), Ok(serde_json::to_value(result).unwrap()));
+        let mut writer = stream;
+        writeln!(writer, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_with_retry_reaches_the_runner_that_replaces_a_stopping_one() {
+        let dir = std::env::temp_dir().join(format!("hexe-rpc-retry-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.join(hexe_shared::RUNNER_SOCKET_FILE);
+        let runner = runner_replaced_after_the_probe(&socket);
+
+        let result = connect_with_retry(&socket, false).await;
+
+        assert!(result.is_ok(), "{result:?}");
+        runner.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
