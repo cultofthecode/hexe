@@ -797,6 +797,11 @@ mod tests {
         let (connection, mut endpoint) = connect();
         let mut events = connection.subscribe("sessions/event");
         let mut others = connection.subscribe("other/event");
+        let caller = connection.clone();
+        let call = tokio::spawn(async move { caller.call::<Value>("echo", ()).await });
+        let request = endpoint.next_request().await;
+        endpoint.respond(&request, Ok(Value::Null)).await;
+        call.await.unwrap().unwrap();
 
         endpoint.notify("sessions/event", json!(1)).await;
         endpoint.notify("unknown/event", json!(0)).await;

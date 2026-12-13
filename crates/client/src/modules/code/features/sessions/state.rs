@@ -170,7 +170,9 @@ impl SessionsState {
         self.sessions.iter_mut().find(|session| session.id == id)
     }
 
-    /// Ends `start`: lists the started session and shows it, or keeps the error to show it.
+    /// Ends `start`: lists the started session, or keeps the error to show it. A started session
+    /// is shown only while the main pane shows the form, so a session the user chose meanwhile
+    /// stays. An error brings the form back, because the form shows it.
     pub fn apply_start_result(
         &mut self,
         start: StartId,
@@ -182,15 +184,23 @@ impl SessionsState {
             self.is_slow = false;
         }
         match result {
-            Ok(started) => self.list_and_select(summary(started, params)),
-            Err(error) => self.show_error(error),
+            Ok(started) => self.list(summary(started, params)),
+            Err(error) => self.show_start_error(error),
         }
     }
 
-    /// Lists `session` first and shows it in the main pane.
-    fn list_and_select(&mut self, session: SessionSummary) {
-        self.selected = Some(session.id.clone());
+    /// Lists `session` first, and shows it when the main pane shows the form.
+    fn list(&mut self, session: SessionSummary) {
+        if self.selected.is_none() {
+            self.selected = Some(session.id.clone());
+        }
         self.sessions.insert(0, session);
+    }
+
+    /// Shows the form with `error` as the reason the session did not start.
+    fn show_start_error(&mut self, error: StartError) {
+        self.selected = None;
+        self.show_error(error);
     }
 
     /// Shows `error` as the reason the session did not start.
@@ -325,6 +335,28 @@ mod tests {
             state.selected_session().unwrap().status,
             SessionStatus::Running
         );
+    }
+
+    #[test]
+    fn a_start_that_ends_while_another_session_is_shown_keeps_that_session() {
+        let mut state = state_with_session();
+        let start = state.begin_start().unwrap();
+
+        state.apply_start_result(start, params("second"), started("s2"));
+
+        assert_eq!(state.sessions[0].id, "s2");
+        assert_eq!(state.selected.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn a_failed_start_brings_the_form_back_with_its_error() {
+        let mut state = state_with_session();
+        let start = state.begin_start().unwrap();
+
+        state.apply_start_result(start, params("second"), Err(StartError::NotConnected));
+
+        assert_eq!(state.selected_session(), None);
+        assert!(state.error.is_some());
     }
 
     #[test]

@@ -6,7 +6,7 @@ pub mod lifetime;
 pub mod sessions;
 
 /// Version of the Hexe Code protocol. Bump it on breaking changes.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Error code sent when client and server protocol versions differ.
 pub const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32000;

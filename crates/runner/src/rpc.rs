@@ -7,24 +7,32 @@ use hexe_shared::protocol::sessions::SESSION_START;
 use hexe_shared::protocol::{
     INITIALIZE, InitializeParams, InitializeResult, PROTOCOL_VERSION, UNSUPPORTED_PROTOCOL_VERSION,
 };
+use std::sync::Arc;
+
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::features::lifetime::{self, Lifetime};
 use crate::features::sessions::{self, Sessions};
 
+/// How many notifications of one request can wait for the client before the runner gives up on
+/// the client and closes its connection.
+pub(crate) const NOTIFICATION_BACKLOG: usize = 1024;
+
 /// Sends notifications to the client of one connection. Clones send to the same client.
 #[derive(Debug, Clone)]
 pub(crate) struct Notifier {
-    lines: mpsc::UnboundedSender<String>,
+    lines: mpsc::Sender<String>,
+    overflow: Arc<Notify>,
 }
 
 impl Notifier {
     /// A notifier and the channel its serialized notifications wait in until the connection
-    /// writes them.
-    pub(crate) fn new() -> (Self, mpsc::UnboundedReceiver<String>) {
-        let (lines, notifications) = mpsc::unbounded_channel();
-        (Self { lines }, notifications)
+    /// writes them. When the channel is full, the notifier signals `overflow`, so the connection
+    /// can close instead of keeping ever more lines for a client that does not read.
+    pub(crate) fn new(overflow: Arc<Notify>) -> (Self, mpsc::Receiver<String>) {
+        let (lines, notifications) = mpsc::channel(NOTIFICATION_BACKLOG);
+        (Self { lines, overflow }, notifications)
     }
 
     /// Sends the notification `method` with `params`. Does nothing once the client has gone.
@@ -32,7 +40,9 @@ impl Notifier {
         let notification = Notification::new(method, params);
         let line = serde_json::to_string(&notification)
             .expect("invariant: a notification of JSON values always serializes");
-        self.lines.send(line + "\n").ok();
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.lines.try_send(line + "\n") {
+            self.overflow.notify_one();
+        }
     }
 }
 
@@ -88,4 +98,39 @@ fn ensure_supported_version(version: u32) -> Result<(), ErrorObject> {
         UNSUPPORTED_PROTOCOL_VERSION,
         format!("unsupported protocol version {version}, runner speaks {PROTOCOL_VERSION}"),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::time::timeout;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_full_backlog_signals_an_overflow() {
+        let overflow = Arc::new(Notify::new());
+        let (notifier, _notifications) = Notifier::new(overflow.clone());
+
+        for _ in 0..=NOTIFICATION_BACKLOG {
+            notifier.notify("sessions/event", Value::Null);
+        }
+
+        timeout(Duration::from_secs(5), overflow.notified())
+            .await
+            .expect("no overflow was signalled");
+    }
+
+    #[tokio::test]
+    async fn notifications_within_the_backlog_signal_no_overflow() {
+        let overflow = Arc::new(Notify::new());
+        let (notifier, _notifications) = Notifier::new(overflow.clone());
+
+        for _ in 0..NOTIFICATION_BACKLOG {
+            notifier.notify("sessions/event", Value::Null);
+        }
+
+        assert!(timeout(Duration::ZERO, overflow.notified()).await.is_err());
+    }
 }

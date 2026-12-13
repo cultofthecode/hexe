@@ -7,12 +7,14 @@ mod features;
 mod rpc;
 mod socket;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::net::unix::OwnedWriteHalf;
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::Notify;
+use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::time::sleep;
 
 use features::lifetime::{Connected, Lifetime};
@@ -21,6 +23,10 @@ use rpc::Notifier;
 pub use socket::{Listener, bind, default_path};
 
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// How many lines wait for a connection's writer. A response waits for room; the notifications
+/// wait in their own backlog (see [`rpc::NOTIFICATION_BACKLOG`]).
+const OUTGOING_CAPACITY: usize = 64;
 
 /// How long a runner with `keepRunning` off waits without a client before it stops. Long enough
 /// for a client to connect after it started the runner, or to reconnect.
@@ -66,15 +72,36 @@ async fn wait_after_accept_error(error: &std::io::Error) {
 }
 
 /// Answers each request line until the client disconnects or a write fails. Writing runs in its
-/// own task, so responses and notifications share one ordered stream of lines. `connected`
-/// counts the client until then.
+/// own task, so responses and notifications share one ordered stream of lines. A client that
+/// falls more than [`rpc::NOTIFICATION_BACKLOG`] notifications behind is disconnected, so it
+/// cannot make the runner keep ever more lines in memory.
+/// `connected` counts the client until the connection closes.
 async fn handle_connection(connection: UnixStream, sessions: Sessions, connected: Connected) {
     let (reader, writer) = connection.into_split();
-    let (outgoing, to_write) = mpsc::unbounded_channel();
-    tokio::spawn(write_lines(writer, to_write));
+    let (outgoing, to_write) = mpsc::channel(OUTGOING_CAPACITY);
+    let writing = tokio::spawn(write_lines(writer, to_write));
+    let overflow = Arc::new(Notify::new());
+    tokio::select! {
+        () = answer_requests(reader, &sessions, connected.lifetime(), &outgoing, &overflow) => {}
+        () = overflow.notified() => {
+            eprintln!("closing a connection whose client does not read its notifications");
+            writing.abort();
+        }
+    }
+}
+
+/// Answers each request line until the client disconnects or the connection can no longer be
+/// written to.
+async fn answer_requests(
+    reader: OwnedReadHalf,
+    sessions: &Sessions,
+    lifetime: &Lifetime,
+    outgoing: &Sender<String>,
+    overflow: &Arc<Notify>,
+) {
     let mut lines = BufReader::new(reader).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        if !answer(&line, &sessions, connected.lifetime(), &outgoing).await {
+        if !answer(&line, sessions, lifetime, outgoing, overflow).await {
             break;
         }
     }
@@ -87,11 +114,12 @@ async fn answer(
     line: &str,
     sessions: &Sessions,
     lifetime: &Lifetime,
-    outgoing: &UnboundedSender<String>,
+    outgoing: &Sender<String>,
+    overflow: &Arc<Notify>,
 ) -> bool {
-    let (notifier, notifications) = Notifier::new();
+    let (notifier, notifications) = Notifier::new(overflow.clone());
     let reply = rpc::handle_text(line, sessions, lifetime, notifier).await + "\n";
-    if outgoing.send(reply).is_err() {
+    if outgoing.send(reply).await.is_err() {
         return false;
     }
     tokio::spawn(pass_on(notifications, outgoing.clone()));
@@ -100,16 +128,16 @@ async fn answer(
 
 /// Passes each line on to the connection's writer until no more lines come or the writer has
 /// stopped.
-async fn pass_on(mut lines: UnboundedReceiver<String>, outgoing: UnboundedSender<String>) {
+async fn pass_on(mut lines: Receiver<String>, outgoing: Sender<String>) {
     while let Some(line) = lines.recv().await {
-        if outgoing.send(line).is_err() {
+        if outgoing.send(line).await.is_err() {
             break;
         }
     }
 }
 
 /// Writes each line to the client until a write fails or no more lines come.
-async fn write_lines(mut writer: OwnedWriteHalf, mut lines: UnboundedReceiver<String>) {
+async fn write_lines(mut writer: OwnedWriteHalf, mut lines: Receiver<String>) {
     while let Some(line) = lines.recv().await {
         if writer.write_all(line.as_bytes()).await.is_err() {
             break;
