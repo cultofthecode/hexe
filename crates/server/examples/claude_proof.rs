@@ -40,8 +40,9 @@ const ENTRYPOINT: &str = "hexe";
 
 /// Variables a parent Claude session sets. They must not leak into the child,
 /// for example when Hexe itself is started from Claude Code. T3 Code's list,
-/// plus `CLAUDE_CODE_SSE_PORT` as other ports remove it.
-const HOST_SESSION_VARIABLES: [&str; 13] = [
+/// plus `CLAUDE_CODE_SSE_PORT` as other ports remove it, plus the variables
+/// Claude Code 2.1.346 sets for its own child processes.
+const HOST_SESSION_VARIABLES: [&str; 17] = [
     "CLAUDECODE",
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_CODE_HOST_SESSION_ID",
@@ -52,9 +53,13 @@ const HOST_SESSION_VARIABLES: [&str; 13] = [
     "CLAUDE_CODE_EXECPATH",
     "CLAUDE_CODE_DESKTOP_APP_VERSION",
     "CLAUDE_CODE_SSE_PORT",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE",
+    "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
     "CLAUDE_EFFORT",
     "CLAUDE_PID",
     "CLAUDE_AGENT_SDK_VERSION",
+    "AI_AGENT",
 ];
 
 /// How the app names itself to Claude Code, as the SDK's `client_app` option does.
@@ -91,7 +96,9 @@ enum SessionEvent {
     Usage {
         input_tokens: u64,
         output_tokens: u64,
-        cost_usd: Option<f64>,
+        cache_read_input_tokens: u64,
+        cache_creation_input_tokens: u64,
+        session_cost_usd: Option<f64>,
     },
     Done {
         is_error: bool,
@@ -487,7 +494,13 @@ fn result_events(raw: &Value) -> Vec<SessionEvent> {
         SessionEvent::Usage {
             input_tokens: raw["usage"]["input_tokens"].as_u64().unwrap_or(0),
             output_tokens: raw["usage"]["output_tokens"].as_u64().unwrap_or(0),
-            cost_usd: raw["total_cost_usd"].as_f64(),
+            cache_read_input_tokens: raw["usage"]["cache_read_input_tokens"]
+                .as_u64()
+                .unwrap_or(0),
+            cache_creation_input_tokens: raw["usage"]["cache_creation_input_tokens"]
+                .as_u64()
+                .unwrap_or(0),
+            session_cost_usd: raw["total_cost_usd"].as_f64(),
         },
         SessionEvent::Done {
             is_error: raw["is_error"].as_bool().unwrap_or(false),
