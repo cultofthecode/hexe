@@ -29,6 +29,9 @@ use crate::local_runner;
 /// How long the client waits for the runner to answer `initialize`.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long the app waits at quit for the local runner to take its `keepRunning` value.
+const QUIT_TELL_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// The tokio runtime that does the runner I/O of the whole app, on a thread of its own. It is a
 /// GPUI global, installed by [`init`], and it stops when it is dropped.
 #[derive(Debug)]
@@ -142,16 +145,6 @@ impl Endpoint {
         self.send_keep_running(cx);
     }
 
-    /// Records `keep_running` and returns the call that tells the connected runner, for the app
-    /// to await when it quits. `None` when no runner is connected.
-    pub fn keep_running_on_quit(
-        &mut self,
-        keep_running: bool,
-    ) -> Option<impl Future<Output = ()> + use<>> {
-        self.keep_running = keep_running;
-        self.keep_running_call()
-    }
-
     /// Tells the connected runner whether to keep running, in the background.
     fn send_keep_running(&self, cx: &mut App) {
         if let Some(call) = self.keep_running_call() {
@@ -194,6 +187,28 @@ impl Endpoint {
     }
 }
 
+/// Tells the local runner, over a connection of its own, whether to keep running, and blocks
+/// until it answers or [`QUIT_TELL_TIMEOUT`] has passed. The app calls it when it quits: GPUI
+/// waits only briefly for quit tasks, and the endpoint may not be connected yet. Does nothing
+/// when no runner listens. A failure is only logged: the runner then keeps its previous value.
+pub fn tell_local_runner_on_quit(keep_running: bool, cx: &App) {
+    let telling = cx.global::<Runtime>().spawn(async move {
+        let socket = local_runner::socket_path()?;
+        tokio::time::timeout(
+            QUIT_TELL_TIMEOUT,
+            local_runner::tell_keep_running(&socket, keep_running),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no answer in time"))?
+    });
+    match telling.blocking_recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) if is_worth_retrying(&error) => {}
+        Ok(Err(error)) => eprintln!("cannot tell {RUNNER_NAME} whether to keep running: {error}"),
+        Err(_) => eprintln!("{}", runtime_stopped()),
+    }
+}
+
 /// Starts the local runner if needed, connects to it and performs the handshake. Runs on the
 /// [`Runtime`].
 async fn connect_local_runner(keep_running: bool) -> io::Result<Connection> {
@@ -213,7 +228,8 @@ async fn connect_with_retry(socket: &Path, keep_running: bool) -> io::Result<Con
 }
 
 /// Starts the runner at `socket` if needed, connects to it, performs the handshake and tells it
-/// whether to keep running. Stops a runner that is outdated, so the next try can start a new one.
+/// whether to keep running. A runner from another version of Hexe is left alone, because another
+/// app may use it; the error tells the user how to stop it.
 async fn connect_once(socket: &Path, keep_running: bool) -> io::Result<Connection> {
     local_runner::ensure_running(socket, keep_running).await?;
     let stream = local_runner::connect(socket).await?;
@@ -221,7 +237,7 @@ async fn connect_once(socket: &Path, keep_running: bool) -> io::Result<Connectio
     let connection = Connection::open(stream);
     match introduce(&connection, keep_running).await? {
         Ok(()) => Ok(connection),
-        Err(CallError::Rpc(error)) if is_outdated(&error) => replace_outdated(runner, &error).await,
+        Err(CallError::Rpc(error)) if is_outdated(&error) => Err(outdated(runner, &error)),
         Err(CallError::Closed) => Err(io::Error::new(
             io::ErrorKind::ConnectionAborted,
             format!("{RUNNER_NAME} closed the connection during the handshake"),
@@ -256,26 +272,26 @@ fn is_outdated(error: &ErrorObject) -> bool {
     matches!(error.code, UNSUPPORTED_PROTOCOL_VERSION | METHOD_NOT_FOUND)
 }
 
-/// Stops the outdated runner with the process id `runner`, so the next try starts the runner of
-/// this version. Fails with a reason a retry cannot fix when the runner cannot be stopped.
-async fn replace_outdated(runner: Option<i32>, error: &ErrorObject) -> io::Result<Connection> {
-    if let Err(stop_error) = local_runner::stop_outdated(runner).await {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!(
-                "{RUNNER_NAME} is from another version ({error}) and cannot be stopped: {stop_error}"
-            ),
-        ));
-    }
-    Err(io::Error::new(
-        io::ErrorKind::ConnectionReset,
-        format!("stopped an outdated {RUNNER_NAME}: {error}"),
-    ))
+/// The error for a runner from another version of Hexe. It is not stopped: another app may use
+/// it and its sessions. A retry cannot fix this, so the error has the kind `Unsupported`.
+fn outdated(runner: Option<i32>, error: &ErrorObject) -> io::Error {
+    let process = runner.map_or_else(String::new, |pid| format!(" (process {pid})"));
+    let stop = runner.map_or_else(
+        || format!("stop {RUNNER_NAME}"),
+        |pid| format!("stop it with `kill {pid}`"),
+    );
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "{RUNNER_NAME}{process} is from another version of Hexe ({error}). Quit the Hexe app \
+             that uses it, or {stop}, then start Hexe again."
+        ),
+    )
 }
 
 /// Whether a second try can succeed: only after the runner went away or closed the connection.
-/// Other failures, such as an unsafe socket directory, a timeout or a runner that cannot be
-/// replaced, would only fail again.
+/// Other failures, such as an unsafe socket directory, a timeout or a runner from another version,
+/// would only fail again.
 fn is_worth_retrying(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -772,6 +788,18 @@ mod tests {
         let outdated = [&other_version, &unknown_method, &other_error].map(is_outdated);
 
         assert_eq!(outdated, [true, true, false]);
+    }
+
+    #[test]
+    fn an_outdated_runner_is_reported_with_how_to_stop_it() {
+        let error = outdated(
+            Some(42),
+            &ErrorObject::new(METHOD_NOT_FOUND, "unknown method"),
+        );
+
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(!is_worth_retrying(&error));
+        assert!(error.to_string().contains("kill 42"));
     }
 
     #[test]

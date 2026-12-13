@@ -21,7 +21,8 @@ pub(super) struct Values {
 #[derive(Debug)]
 pub(super) struct Writer {
     changes: Option<mpsc::Sender<Values>>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<bool>>,
+    last_saved: bool,
 }
 
 impl Writer {
@@ -35,6 +36,7 @@ impl Writer {
             .ok();
         Self {
             changes: Some(changes),
+            last_saved: thread.is_some(),
             thread,
         }
     }
@@ -44,6 +46,7 @@ impl Writer {
         Self {
             changes: None,
             thread: None,
+            last_saved: false,
         }
     }
 
@@ -58,16 +61,15 @@ impl Writer {
         }
     }
 
-    /// Takes no more changes and waits until every queued change is saved. Blocks the calling
-    /// thread, so the app calls it once, when it quits.
-    pub(super) fn flush(&mut self) {
+    /// Takes no more changes, waits until every queued change is saved and returns whether the
+    /// file holds this app's last change: true when the last save succeeded or nothing changed.
+    /// Blocks the calling thread, so the app calls it when it quits.
+    pub(super) fn flush(&mut self) -> bool {
         self.changes = None;
-        let Some(thread) = self.thread.take() else {
-            return;
-        };
-        if thread.join().is_err() {
-            eprintln!("saving settings failed");
+        if let Some(thread) = self.thread.take() {
+            self.last_saved = thread.join().unwrap_or(false);
         }
+        self.last_saved
     }
 }
 
@@ -95,13 +97,16 @@ pub(super) fn reload(fallback: Values) -> Values {
     })
 }
 
-/// Saves each change received until every sender is dropped.
-fn save_each(path: &Path, received: mpsc::Receiver<Values>) {
+/// Saves each change received until every sender is dropped, and returns whether the last save
+/// succeeded (true when nothing changed).
+fn save_each(path: &Path, received: mpsc::Receiver<Values>) -> bool {
+    let mut last_saved = true;
     for values in received {
-        if let Err(error) = save(path, values) {
-            eprintln!("cannot save settings to {}: {error}", path.display());
-        }
+        last_saved = save(path, values)
+            .inspect_err(|error| eprintln!("cannot save settings to {}: {error}", path.display()))
+            .is_ok();
     }
+    last_saved
 }
 
 /// The settings at `path`, or the defaults when they cannot be read.
@@ -212,9 +217,27 @@ mod tests {
         writer.save(Values::default());
         writer.save(last);
 
-        writer.flush();
+        let saved = writer.flush();
 
+        assert!(saved);
         assert_eq!(load(&path).unwrap(), last);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn flush_reports_a_last_save_that_failed() {
+        let dir = temp_dir_path("unwritable");
+        std::fs::create_dir_all(&dir).unwrap();
+        let not_a_dir = dir.join("file");
+        std::fs::write(&not_a_dir, "").unwrap();
+        let mut writer = Writer::start(not_a_dir.join(SETTINGS_FILE));
+        writer.save(Values {
+            keep_runner_running: true,
+        });
+
+        let saved = writer.flush();
+
+        assert!(!saved);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

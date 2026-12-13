@@ -10,7 +10,7 @@ use hexe_shared::protocol::lifetime::{
 };
 use hexe_shared::{RUNNER_NAME, STOP_WHEN_UNUSED_FLAG};
 use nix::errno::Errno;
-use nix::sys::signal::{Signal, kill, killpg};
+use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
@@ -119,44 +119,18 @@ pub fn peer_pid(stream: &UnixStream) -> Option<i32> {
     stream.peer_cred().ok()?.pid()
 }
 
-/// Stops a runner that is from another version of Hexe, given its process id from
-/// [`peer_pid`], and waits until it has exited: SIGTERM, then SIGKILL after [`STOP_GRACE`]. The
-/// runner may not have been started by this client, so only that process gets the signals. Call
-/// it while the connection to the runner is still open, so the id cannot belong to another
-/// process yet.
+/// Connects to the runner at `socket` without starting one, performs the handshake and tells it
+/// whether to keep running, then closes the connection.
 ///
 /// # Errors
 ///
-/// Fails when the process id is unknown, or the process cannot be signalled.
-pub async fn stop_outdated(pid: Option<i32>) -> io::Result<()> {
-    let pid = pid
-        .map(Pid::from_raw)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "its process id is unknown"))?;
-    send(pid, Signal::SIGTERM)?;
-    if !process_exits_within(pid, STOP_GRACE).await {
-        send(pid, Signal::SIGKILL)?;
-    }
-    Ok(())
-}
-
-/// Sends `signal` to the process `pid`. A process that is already gone counts as success.
-fn send(pid: Pid, signal: Signal) -> io::Result<()> {
-    match kill(pid, signal) {
-        Ok(()) | Err(Errno::ESRCH) => Ok(()),
-        Err(error) => Err(io::Error::from(error)),
-    }
-}
-
-/// Whether the process `pid` is gone within `grace`.
-async fn process_exits_within(pid: Pid, grace: Duration) -> bool {
-    let deadline = Instant::now() + grace;
-    while Instant::now() < deadline {
-        if kill(pid, None) == Err(Errno::ESRCH) {
-            return true;
-        }
-        sleep(STOP_POLL_INTERVAL).await;
-    }
-    false
+/// Fails when no runner listens at `socket`, or the runner does not take the value.
+pub async fn tell_keep_running(socket: &Path, keep_running: bool) -> io::Result<()> {
+    let connection = Connection::open(connect(socket).await?);
+    connection.initialize().await.map_err(io::Error::other)?;
+    set_keep_running(&connection, keep_running)
+        .await
+        .map_err(io::Error::other)
 }
 
 /// Stops `runner` on the blocking pool, so the wait does not hold up the runtime.
@@ -337,25 +311,6 @@ mod tests {
         let status = runner.process.wait().await.unwrap();
         assert_eq!(status.signal(), Some(Signal::SIGKILL as i32));
         assert!(eventually_gone(child).await);
-    }
-
-    #[tokio::test]
-    async fn stop_outdated_sends_sigterm_and_waits_for_the_exit() {
-        let mut process = spawn_group("exec sleep 30");
-        let pid = process.id().and_then(|id| i32::try_from(id).ok());
-        let waiting = tokio::spawn(async move { process.wait().await.unwrap() });
-
-        stop_outdated(pid).await.unwrap();
-
-        let status = waiting.await.unwrap();
-        assert_eq!(status.signal(), Some(Signal::SIGTERM as i32));
-    }
-
-    #[tokio::test]
-    async fn stop_outdated_fails_without_a_process_id() {
-        let error = stop_outdated(None).await.unwrap_err();
-
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]
