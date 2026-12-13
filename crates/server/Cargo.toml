@@ -17,3 +17,6 @@ serde_json.workspace = true
 [dev-dependencies]
 futures-util.workspace = true
 tokio-tungstenite.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+nix.workspace = true
