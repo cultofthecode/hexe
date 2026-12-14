@@ -71,18 +71,24 @@ async fn wait_after_accept_error(error: &std::io::Error) {
     sleep(ACCEPT_RETRY_DELAY).await;
 }
 
-/// Answers each request line until the client disconnects or a write fails. Writing runs in its
-/// own task, so responses and notifications share one ordered stream of lines. A client that
-/// falls more than [`rpc::NOTIFICATION_BACKLOG`] notifications behind is disconnected, so it
-/// cannot make the runner keep ever more lines in memory.
+/// Answers each request line until the client stops sending, then keeps writing until the
+/// notifications end or a write fails. Writing runs in its own task, so responses and
+/// notifications share one ordered stream of lines. A client that falls more than
+/// [`rpc::NOTIFICATION_BACKLOG`] notifications behind is disconnected at any time, also after it
+/// stopped sending, so it cannot make the runner keep ever more lines in memory, and it never
+/// gets a stream with gaps.
 /// `connected` counts the client until the connection closes.
 async fn handle_connection(connection: UnixStream, sessions: Sessions, connected: Connected) {
     let (reader, writer) = connection.into_split();
     let (outgoing, to_write) = mpsc::channel(OUTGOING_CAPACITY);
-    let writing = tokio::spawn(write_lines(writer, to_write));
+    let mut writing = tokio::spawn(write_lines(writer, to_write));
     let overflow = Arc::new(Notify::new());
+    let requests_then_writes = async {
+        answer_requests(reader, &sessions, connected.lifetime(), outgoing, &overflow).await;
+        (&mut writing).await.ok();
+    };
     tokio::select! {
-        () = answer_requests(reader, &sessions, connected.lifetime(), &outgoing, &overflow) => {}
+        () = requests_then_writes => {}
         () = overflow.notified() => {
             eprintln!("closing a connection whose client does not read its notifications");
             writing.abort();
@@ -90,18 +96,18 @@ async fn handle_connection(connection: UnixStream, sessions: Sessions, connected
     }
 }
 
-/// Answers each request line until the client disconnects or the connection can no longer be
-/// written to.
+/// Answers each request line until the client stops sending or the connection can no longer be
+/// written to. Then it drops `outgoing`, so the writer ends once the last notification is written.
 async fn answer_requests(
     reader: OwnedReadHalf,
     sessions: &Sessions,
     lifetime: &Lifetime,
-    outgoing: &Sender<String>,
+    outgoing: Sender<String>,
     overflow: &Arc<Notify>,
 ) {
     let mut lines = BufReader::new(reader).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        if !answer(&line, sessions, lifetime, outgoing, overflow).await {
+        if !answer(&line, sessions, lifetime, &outgoing, overflow).await {
             break;
         }
     }

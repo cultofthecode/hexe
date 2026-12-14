@@ -629,7 +629,10 @@ fn status_badge(status: SessionStatus) -> Badge {
             .variant(BadgeVariant::Secondary)
             .spinner_start(Spinner::new())
             .child("Running"),
-        _ => Badge::new().variant(BadgeVariant::Outline).child("Ended"),
+        SessionStatus::Disconnected => Badge::new()
+            .variant(BadgeVariant::Outline)
+            .child("Connection lost"),
+        SessionStatus::Exited(_) => Badge::new().variant(BadgeVariant::Outline).child("Ended"),
     }
 }
 

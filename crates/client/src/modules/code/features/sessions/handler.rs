@@ -96,8 +96,12 @@ impl SessionEvents {
         None
     }
 
-    /// The event that `params` carries, if it is an event of this session.
+    /// The event that `params` carries, if it is an event of this session. Events of other
+    /// sessions are skipped before they are decoded.
     fn event_of_this_session(&self, params: Value) -> Option<SessionEvent> {
+        if params.get("sessionId").and_then(Value::as_str) != Some(self.session_id.as_str()) {
+            return None;
+        }
         let params: SessionEventParams = serde_json::from_value(params)
             .inspect_err(|error| eprintln!("skipping a {SESSION_EVENT} notification: {error}"))
             .ok()?;
@@ -272,10 +276,11 @@ mod tests {
     }
 
     /// A connection to a fake runner that starts the session `s1` and then sends `events`, as
-    /// `(session id, event)` pairs, until it closes the connection.
+    /// `(session id, event)` pairs, until it closes the connection, and the events of `s1`. The
+    /// caller keeps the connection, as the endpoint does in the app.
     async fn start_on_fake_runner_that_sends(
         events: Vec<(&'static str, SessionEventKind)>,
-    ) -> SessionEvents {
+    ) -> (Connection, SessionEvents) {
         let (client, runner) = UnixStream::pair().unwrap();
         let connection = Connection::open(client);
         tokio::spawn(async move {
@@ -290,10 +295,10 @@ mod tests {
                 send_event(&mut writer, session_id, kind).await;
             }
         });
-        start_session(Some(connection), &params())
+        let started = start_session(Some(connection.clone()), &params())
             .await
-            .unwrap()
-            .events
+            .unwrap();
+        (connection, started.events)
     }
 
     async fn send_event(writer: &mut OwnedWriteHalf, session_id: &str, kind: SessionEventKind) {
@@ -318,7 +323,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_events_skip_other_sessions_and_end_after_exited() {
-        let mut events = start_on_fake_runner_that_sends(vec![
+        let (_connection, mut events) = start_on_fake_runner_that_sends(vec![
             ("s1", message("mine")),
             ("s2", message("theirs")),
             ("s1", SessionEventKind::Exited { exit_code: Some(0) }),
@@ -336,7 +341,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_events_end_when_the_connection_closes() {
-        let mut events = start_on_fake_runner_that_sends(vec![("s1", message("hi"))]).await;
+        let (_connection, mut events) =
+            start_on_fake_runner_that_sends(vec![("s1", message("hi"))]).await;
 
         let first = events.next().await;
 

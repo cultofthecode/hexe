@@ -8,7 +8,8 @@ pub const SESSION_START: &str = "sessions/start";
 
 /// The notification that carries one [`SessionEvent`] of a session, with
 /// [`SessionEventParams`]. The runner sends it to the connection that started the session, only
-/// after the response to [`SESSION_START`], in the order the events happen.
+/// after the response to [`SESSION_START`], in the order the events happen. [`SessionEventKind::Exited`]
+/// is always the last one.
 pub const SESSION_EVENT: &str = "sessions/event";
 
 /// Error code sent when the project folder does not exist or is not a folder.

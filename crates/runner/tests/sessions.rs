@@ -45,13 +45,21 @@ fn temp_dir() -> PathBuf {
     dir
 }
 
-/// Starts the runner binary on a socket in a fresh runtime directory and waits until it listens.
+/// Starts the runner binary with `tests/fake_claude.sh` as `claude`.
 async fn start_runner_process() -> RunnerProcess {
+    start_runner_process_with("fake_claude.sh").await
+}
+
+/// Starts the runner binary on a socket in a fresh runtime directory, with the script `fake` in
+/// `tests/` as `claude`, and waits until it listens.
+async fn start_runner_process_with(fake: &str) -> RunnerProcess {
     let base = temp_dir();
     let bin = base.join("bin");
     std::fs::create_dir(&bin).unwrap();
     symlink(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_claude.sh"),
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join(fake),
         bin.join("claude"),
     )
     .unwrap();
@@ -249,6 +257,49 @@ async fn session_events_reach_the_client_after_the_response_until_the_agent_exit
     assert_eq!(kinds, expected_fake_session());
     runner.stop().await;
     std::fs::remove_dir_all(&runner.base).unwrap();
+}
+
+#[tokio::test]
+async fn a_client_that_half_closes_and_falls_behind_gets_no_gaps_in_its_events() {
+    let mut runner = start_runner_process_with("flood_claude.sh").await;
+    let project = runner.base.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut connection = BufReader::new(UnixStream::connect(&runner.socket).await.unwrap());
+    let line = format!("{}\n", session_start_request(&project));
+    connection
+        .get_mut()
+        .write_all(line.as_bytes())
+        .await
+        .unwrap();
+    connection.get_mut().shutdown().await.unwrap();
+    wait_until(|| project.join("flooded").exists()).await;
+
+    let numbers = message_numbers_until_closed_or_exited(&mut connection).await;
+
+    let expected: Vec<usize> = (0..numbers.len()).collect();
+    assert_eq!(numbers, expected, "the events have a gap");
+    runner.stop().await;
+    std::fs::remove_dir_all(&runner.base).unwrap();
+}
+
+/// Reads the response and then the numbers of the flood's messages ("m<number>") until the
+/// runner closes the connection or the session's `exited` arrives.
+async fn message_numbers_until_closed_or_exited(
+    connection: &mut BufReader<UnixStream>,
+) -> Vec<usize> {
+    next_line(connection).await;
+    let mut numbers = Vec::new();
+    loop {
+        let line = next_line(connection).await;
+        if line.is_empty() {
+            return numbers;
+        }
+        match session_event(&line).event.kind {
+            SessionEventKind::Message { text, .. } => numbers.push(text[1..].parse().unwrap()),
+            SessionEventKind::Exited { .. } => return numbers,
+            _ => {}
+        }
+    }
 }
 
 #[tokio::test]
