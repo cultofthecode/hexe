@@ -1,4 +1,4 @@
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -6,7 +6,11 @@ use std::time::Duration;
 
 use hexe_runner::UNUSED_GRACE;
 use hexe_shared::STOP_WHEN_UNUSED_FLAG;
-use hexe_shared::jsonrpc::{INVALID_PARAMS, Response};
+use hexe_shared::jsonrpc::{INVALID_PARAMS, Notification, PARSE_ERROR, Response};
+use hexe_shared::protocol::sessions::{SessionEventKind, SessionEventParams};
+use nix::errno::Errno;
+use nix::sys::signal::kill;
+use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -41,11 +45,23 @@ fn start_runner() -> PathBuf {
     path
 }
 
-/// Starts the runner binary with `STOP_WHEN_UNUSED_FLAG` in `base` and waits until it listens.
+/// Starts the runner binary with `STOP_WHEN_UNUSED_FLAG` in `base`, with `tests/quiet_claude.sh`
+/// as `claude`, and waits until it listens.
 async fn start_runner_process(base: &Path) -> Child {
+    let bin = base.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("quiet_claude.sh"),
+        bin.join("claude"),
+    )
+    .unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     let mut process = Command::new(env!("CARGO_BIN_EXE_hexe-runner"))
         .arg(STOP_WHEN_UNUSED_FLAG)
         .env("XDG_RUNTIME_DIR", base)
+        .env("PATH", path)
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -74,6 +90,64 @@ async fn exchange(path: &Path, request: &Value) -> Response {
 
 fn set_keep_running_request(params: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": 1, "method": "lifetime/setKeepRunning", "params": params})
+}
+
+/// Starts a session in `project` on `connection` and reads what the runner sends until the
+/// session has started.
+async fn start_session_and_wait_until_started(
+    connection: &mut BufReader<UnixStream>,
+    project: &Path,
+) {
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "sessions/start",
+        "params": {"projectPath": project, "prompt": "Run a long tool call"}
+    });
+    connection
+        .get_mut()
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    next_line(connection).await;
+    while !matches!(
+        session_event(&next_line(connection).await).event.kind,
+        SessionEventKind::Started { .. }
+    ) {}
+}
+
+async fn next_line(connection: &mut BufReader<UnixStream>) -> String {
+    let mut line = String::new();
+    timeout(WAIT_LIMIT, connection.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    line
+}
+
+/// The params of a line that must be a `sessions/event` notification.
+fn session_event(line: &str) -> SessionEventParams {
+    let notification: Notification = serde_json::from_str(line).unwrap();
+    serde_json::from_value(notification.params).unwrap()
+}
+
+/// The process id the quiet agent wrote.
+fn agent_pid(project: &Path) -> Pid {
+    let pid = std::fs::read_to_string(project.join("pid")).unwrap();
+    Pid::from_raw(pid.trim().parse().unwrap())
+}
+
+fn is_running(pid: Pid) -> bool {
+    kill(pid, None) != Err(Errno::ESRCH)
+}
+
+/// Connects to the runner binary that runs in `base`.
+async fn connect(base: &Path) -> BufReader<UnixStream> {
+    BufReader::new(
+        UnixStream::connect(base.join("hexe-runner.sock"))
+            .await
+            .unwrap(),
+    )
 }
 
 #[tokio::test]
@@ -112,6 +186,92 @@ async fn runner_that_stops_when_unused_runs_while_a_client_is_connected_and_exit
     let status = timeout(WAIT_LIMIT, process.wait()).await.unwrap().unwrap();
 
     assert!(ran_while_connected);
+    assert!(status.success());
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[tokio::test]
+async fn runner_that_stops_when_unused_exits_after_the_client_leaves_during_a_quiet_session() {
+    let base = temp_dir();
+    let mut process = start_runner_process(&base).await;
+    let project = base.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut connection = BufReader::new(
+        UnixStream::connect(base.join("hexe-runner.sock"))
+            .await
+            .unwrap(),
+    );
+    start_session_and_wait_until_started(&mut connection, &project).await;
+    let agent = agent_pid(&project);
+
+    drop(connection);
+    let status = timeout(WAIT_LIMIT, process.wait()).await.unwrap().unwrap();
+
+    assert!(status.success());
+    assert!(!is_running(agent));
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[tokio::test]
+async fn runner_that_stops_when_unused_answers_a_line_that_is_not_utf8_and_exits_after_the_client_leaves()
+ {
+    let base = temp_dir();
+    let mut process = start_runner_process(&base).await;
+    let project = base.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut connection = connect(&base).await;
+    start_session_and_wait_until_started(&mut connection, &project).await;
+
+    connection.get_mut().write_all(b"\xff\n").await.unwrap();
+    let response: Response = serde_json::from_str(&next_line(&mut connection).await).unwrap();
+    drop(connection);
+    let status = timeout(WAIT_LIMIT, process.wait()).await.unwrap().unwrap();
+
+    assert_eq!(response.into_result().unwrap_err().code, PARSE_ERROR);
+    assert!(status.success());
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// Pins a trade-off: the runner cannot tell a client that only closed its sending side from one
+/// that has gone without writing to it, so it stops counting both.
+#[tokio::test]
+async fn runner_that_stops_when_unused_stops_counting_a_client_that_half_closes() {
+    let base = temp_dir();
+    let mut process = start_runner_process(&base).await;
+    let project = base.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut connection = connect(&base).await;
+    start_session_and_wait_until_started(&mut connection, &project).await;
+
+    connection.get_mut().shutdown().await.unwrap();
+    let status = timeout(WAIT_LIMIT, process.wait()).await.unwrap().unwrap();
+
+    assert!(status.success());
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// On Linux, a client that closes with lines it has not read makes the runner's next read fail
+/// with `ConnectionReset` instead of reaching the end.
+#[tokio::test]
+async fn runner_that_stops_when_unused_exits_after_the_client_leaves_without_reading_its_last_line()
+{
+    let base = temp_dir();
+    let mut process = start_runner_process(&base).await;
+    let project = base.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut connection = connect(&base).await;
+    start_session_and_wait_until_started(&mut connection, &project).await;
+    let unknown = json!({"jsonrpc": "2.0", "id": 2, "method": "unknown/method"});
+    connection
+        .get_mut()
+        .write_all(format!("{unknown}\n").as_bytes())
+        .await
+        .unwrap();
+    connection.get_ref().readable().await.unwrap();
+
+    drop(connection);
+    let status = timeout(WAIT_LIMIT, process.wait()).await.unwrap().unwrap();
+
     assert!(status.success());
     std::fs::remove_dir_all(&base).unwrap();
 }
