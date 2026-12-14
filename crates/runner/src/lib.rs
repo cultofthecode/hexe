@@ -84,7 +84,8 @@ async fn wait_after_accept_error(error: &std::io::Error) {
 /// stopped sending, so it cannot make the runner keep ever more lines in memory, and it never
 /// gets a stream with gaps.
 /// `connected` counts the client until it stops sending, so a client that has quit does not keep
-/// the runner running while a session it started sends no events.
+/// the runner running while a session it started sends no events. When a line cannot be read, it
+/// counts the client until the writer ends.
 async fn handle_connection(connection: UnixStream, sessions: Sessions, connected: Connected) {
     let (reader, writer) = connection.into_split();
     let (outgoing, to_write) = mpsc::channel(OUTGOING_CAPACITY);
@@ -92,8 +93,9 @@ async fn handle_connection(connection: UnixStream, sessions: Sessions, connected
     let mut writing = tokio::spawn(write_lines(writer, to_write, stopped));
     let overflow = Arc::new(Notify::new());
     let requests_then_writes = async {
-        answer_requests(reader, &sessions, connected.lifetime(), outgoing, &overflow).await;
-        drop(connected);
+        if answer_requests(reader, &sessions, connected.lifetime(), outgoing, &overflow).await {
+            drop(connected);
+        }
         (&mut writing).await.ok();
     };
     let overflowed = tokio::select! {
@@ -116,19 +118,25 @@ async fn stop_writer(mut writing: JoinHandle<()>, stop: oneshot::Sender<()>) {
     }
 }
 
-/// Answers each request line until the client stops sending or the connection can no longer be
-/// written to. Then it drops `outgoing`, so the writer ends once the last notification is written.
+/// Answers each request line until the client stops sending, a line cannot be read or the
+/// connection can no longer be written to. Then it drops `outgoing`, so the writer ends once the
+/// last notification is written. Returns true only when the client stopped sending.
 async fn answer_requests(
     reader: OwnedReadHalf,
     sessions: &Sessions,
     lifetime: &Lifetime,
     outgoing: Sender<String>,
     overflow: &Arc<Notify>,
-) {
+) -> bool {
     let mut lines = BufReader::new(reader).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    loop {
+        let line = match lines.next_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) => return true,
+            Err(_) => return false,
+        };
         if !answer(&line, sessions, lifetime, &outgoing, overflow).await {
-            break;
+            return false;
         }
     }
 }

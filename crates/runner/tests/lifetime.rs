@@ -9,7 +9,7 @@ use hexe_shared::STOP_WHEN_UNUSED_FLAG;
 use hexe_shared::jsonrpc::{INVALID_PARAMS, Notification, Response};
 use hexe_shared::protocol::sessions::{SessionEventKind, SessionEventParams};
 use nix::errno::Errno;
-use nix::sys::signal::kill;
+use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -141,6 +141,22 @@ fn is_running(pid: Pid) -> bool {
     kill(pid, None) != Err(Errno::ESRCH)
 }
 
+/// Stops the runner with SIGTERM, as a user would, and waits until it has exited.
+async fn stop(process: &mut Child) {
+    let pid = Pid::from_raw(i32::try_from(process.id().unwrap()).unwrap());
+    kill(pid, Signal::SIGTERM).unwrap();
+    timeout(WAIT_LIMIT, process.wait()).await.unwrap().unwrap();
+}
+
+/// Connects to the runner binary that runs in `base`.
+async fn connect(base: &Path) -> BufReader<UnixStream> {
+    BufReader::new(
+        UnixStream::connect(base.join("hexe-runner.sock"))
+            .await
+            .unwrap(),
+    )
+}
+
 #[tokio::test]
 async fn set_keep_running_returns_an_empty_result() {
     let path = start_runner();
@@ -200,5 +216,40 @@ async fn runner_that_stops_when_unused_exits_after_the_client_leaves_during_a_qu
 
     assert!(status.success());
     assert!(!is_running(agent));
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[tokio::test]
+async fn runner_that_stops_when_unused_keeps_counting_a_client_whose_line_cannot_be_read() {
+    let base = temp_dir();
+    let mut process = start_runner_process(&base).await;
+    let project = base.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut connection = connect(&base).await;
+    start_session_and_wait_until_started(&mut connection, &project).await;
+
+    connection.get_mut().write_all(b"\xff\n").await.unwrap();
+    sleep(UNUSED_GRACE + Duration::from_secs(1)).await;
+
+    assert!(process.try_wait().unwrap().is_none());
+    stop(&mut process).await;
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// Pins a trade-off: the runner cannot tell a client that only closed its sending side from one
+/// that has gone without writing to it, so it stops counting both.
+#[tokio::test]
+async fn runner_that_stops_when_unused_stops_counting_a_client_that_half_closes() {
+    let base = temp_dir();
+    let mut process = start_runner_process(&base).await;
+    let project = base.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut connection = connect(&base).await;
+    start_session_and_wait_until_started(&mut connection, &project).await;
+
+    connection.get_mut().shutdown().await.unwrap();
+    let status = timeout(WAIT_LIMIT, process.wait()).await.unwrap().unwrap();
+
+    assert!(status.success());
     std::fs::remove_dir_all(&base).unwrap();
 }
