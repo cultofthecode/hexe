@@ -58,7 +58,7 @@ pub async fn serve(listener: Listener, keep_running: bool, shutdown: impl Future
 }
 
 /// Accepts connections forever and answers each one in its own task. Each connection counts as
-/// a client of `lifetime` until it closes.
+/// a client of `lifetime` until its client stops sending.
 async fn accept_connections(listener: &Listener, sessions: &Sessions, lifetime: &Lifetime) {
     loop {
         match listener.socket.accept().await {
@@ -83,7 +83,8 @@ async fn wait_after_accept_error(error: &std::io::Error) {
 /// [`rpc::NOTIFICATION_BACKLOG`] notifications behind is disconnected at any time, also after it
 /// stopped sending, so it cannot make the runner keep ever more lines in memory, and it never
 /// gets a stream with gaps.
-/// `connected` counts the client until the connection closes.
+/// `connected` counts the client until it stops sending, so a client that has quit does not keep
+/// the runner running while a session it started sends no events.
 async fn handle_connection(connection: UnixStream, sessions: Sessions, connected: Connected) {
     let (reader, writer) = connection.into_split();
     let (outgoing, to_write) = mpsc::channel(OUTGOING_CAPACITY);
@@ -92,6 +93,7 @@ async fn handle_connection(connection: UnixStream, sessions: Sessions, connected
     let overflow = Arc::new(Notify::new());
     let requests_then_writes = async {
         answer_requests(reader, &sessions, connected.lifetime(), outgoing, &overflow).await;
+        drop(connected);
         (&mut writing).await.ok();
     };
     let overflowed = tokio::select! {
