@@ -85,8 +85,7 @@ async fn wait_after_accept_error(error: &std::io::Error) {
 /// stopped sending, so it cannot make the runner keep ever more lines in memory, and it never
 /// gets a stream with gaps.
 /// `connected` counts the client until it stops sending, so a client that has quit does not keep
-/// the runner running while a session it started sends no events. When a line is not UTF-8, it
-/// counts the client until the writer ends.
+/// the runner running while a session it started sends no events.
 async fn handle_connection(connection: UnixStream, sessions: Sessions, connected: Connected) {
     let (reader, writer) = connection.into_split();
     let (outgoing, to_write) = mpsc::channel(OUTGOING_CAPACITY);
@@ -94,9 +93,8 @@ async fn handle_connection(connection: UnixStream, sessions: Sessions, connected
     let mut writing = tokio::spawn(write_lines(writer, to_write, stopped));
     let overflow = Arc::new(Notify::new());
     let requests_then_writes = async {
-        if answer_requests(reader, &sessions, connected.lifetime(), outgoing, &overflow).await {
-            drop(connected);
-        }
+        answer_requests(reader, &sessions, connected.lifetime(), outgoing, &overflow).await;
+        drop(connected);
         (&mut writing).await.ok();
     };
     let overflowed = tokio::select! {
@@ -119,29 +117,37 @@ async fn stop_writer(mut writing: JoinHandle<()>, stop: oneshot::Sender<()>) {
     }
 }
 
-/// Answers each request line until the client stops sending, a line cannot be read or the
-/// connection can no longer be written to. Then it drops `outgoing`, so the writer ends once the
-/// last notification is written. Returns true when the client stopped sending, also when reading
-/// failed because it has gone, for example with `ConnectionReset` after it closed with lines it
-/// had not read. Returns false for a line that is not UTF-8.
+/// Answers each request line until the client stops sending, reading fails or the connection
+/// can no longer be written to. A line that is not UTF-8 gets a parse error, and reading goes on.
+/// Any other read error, such as `ConnectionReset` after the client closed with lines it had not
+/// read, means the client has gone. Then it drops `outgoing`, so the writer ends once the last
+/// notification is written.
 async fn answer_requests(
     reader: OwnedReadHalf,
     sessions: &Sessions,
     lifetime: &Lifetime,
     outgoing: Sender<String>,
     overflow: &Arc<Notify>,
-) -> bool {
+) {
     let mut lines = BufReader::new(reader).lines();
     loop {
-        let line = match lines.next_line().await {
-            Ok(Some(line)) => line,
-            Ok(None) => return true,
-            Err(error) => return error.kind() != ErrorKind::InvalidData,
+        let answered = match lines.next_line().await {
+            Ok(Some(line)) => answer(&line, sessions, lifetime, &outgoing, overflow).await,
+            Err(error) if error.kind() == ErrorKind::InvalidData => {
+                answer_unreadable(&error, &outgoing).await
+            }
+            Ok(None) | Err(_) => return,
         };
-        if !answer(&line, sessions, lifetime, &outgoing, overflow).await {
-            return false;
+        if !answered {
+            return;
         }
     }
+}
+
+/// Answers a line that is not UTF-8 with a parse error. Returns false when the connection can no
+/// longer be written to.
+async fn answer_unreadable(error: &std::io::Error, outgoing: &Sender<String>) -> bool {
+    outgoing.send(rpc::parse_error(error) + "\n").await.is_ok()
 }
 
 /// Answers one request line. The notifications the request causes, such as the events of a

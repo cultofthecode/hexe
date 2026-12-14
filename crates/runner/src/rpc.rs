@@ -67,10 +67,18 @@ pub async fn handle_text(
     lifetime: &Lifetime,
     notifier: Notifier,
 ) -> String {
-    let response = match serde_json::from_str::<Request>(text) {
-        Ok(request) => dispatch(request, sessions, lifetime, notifier).await,
-        Err(error) => Response::new(None, Err(ErrorObject::new(PARSE_ERROR, error.to_string()))),
+    let request = match serde_json::from_str::<Request>(text) {
+        Ok(request) => request,
+        Err(error) => return parse_error(&error),
     };
+    let response = dispatch(request, sessions, lifetime, notifier).await;
+    serde_json::to_string(&response).expect("JSON-RPC responses always serialize")
+}
+
+/// The serialized parse error response to a message that cannot be read as JSON, such as a line
+/// that is not UTF-8.
+pub(crate) fn parse_error(error: &impl std::fmt::Display) -> String {
+    let response = Response::new(None, Err(ErrorObject::new(PARSE_ERROR, error.to_string())));
     serde_json::to_string(&response).expect("JSON-RPC responses always serialize")
 }
 

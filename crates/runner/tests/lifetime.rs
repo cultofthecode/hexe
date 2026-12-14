@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use hexe_runner::UNUSED_GRACE;
 use hexe_shared::STOP_WHEN_UNUSED_FLAG;
-use hexe_shared::jsonrpc::{INVALID_PARAMS, Notification, Response};
+use hexe_shared::jsonrpc::{INVALID_PARAMS, Notification, PARSE_ERROR, Response};
 use hexe_shared::protocol::sessions::{SessionEventKind, SessionEventParams};
 use nix::errno::Errno;
-use nix::sys::signal::{Signal, kill};
+use nix::sys::signal::kill;
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -141,13 +141,6 @@ fn is_running(pid: Pid) -> bool {
     kill(pid, None) != Err(Errno::ESRCH)
 }
 
-/// Stops the runner with SIGTERM, as a user would, and waits until it has exited.
-async fn stop(process: &mut Child) {
-    let pid = Pid::from_raw(i32::try_from(process.id().unwrap()).unwrap());
-    kill(pid, Signal::SIGTERM).unwrap();
-    timeout(WAIT_LIMIT, process.wait()).await.unwrap().unwrap();
-}
-
 /// Connects to the runner binary that runs in `base`.
 async fn connect(base: &Path) -> BufReader<UnixStream> {
     BufReader::new(
@@ -220,7 +213,8 @@ async fn runner_that_stops_when_unused_exits_after_the_client_leaves_during_a_qu
 }
 
 #[tokio::test]
-async fn runner_that_stops_when_unused_keeps_counting_a_client_whose_line_is_not_utf8() {
+async fn runner_that_stops_when_unused_answers_a_line_that_is_not_utf8_and_exits_after_the_client_leaves()
+ {
     let base = temp_dir();
     let mut process = start_runner_process(&base).await;
     let project = base.join("project");
@@ -229,10 +223,12 @@ async fn runner_that_stops_when_unused_keeps_counting_a_client_whose_line_is_not
     start_session_and_wait_until_started(&mut connection, &project).await;
 
     connection.get_mut().write_all(b"\xff\n").await.unwrap();
-    sleep(UNUSED_GRACE + Duration::from_secs(1)).await;
+    let response: Response = serde_json::from_str(&next_line(&mut connection).await).unwrap();
+    drop(connection);
+    let status = timeout(WAIT_LIMIT, process.wait()).await.unwrap().unwrap();
 
-    assert!(process.try_wait().unwrap().is_none());
-    stop(&mut process).await;
+    assert_eq!(response.into_result().unwrap_err().code, PARSE_ERROR);
+    assert!(status.success());
     std::fs::remove_dir_all(&base).unwrap();
 }
 
