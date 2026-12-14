@@ -9,7 +9,7 @@ use hexe_shared::protocol::sessions::{SessionEventKind, SessionStartParams, Sess
 
 use super::handler::StartError;
 
-/// How long a start runs before the form says that the runner is slow. The start keeps the Start
+/// How long a start runs before the form says that the runner is slow. The start keeps the send
 /// button off until the runner answers, because the runner handles one request per connection at a
 /// time: a second start would only queue behind it and could start the same session twice.
 pub const SLOW_START_AFTER: Duration = Duration::from_secs(30);
@@ -74,11 +74,16 @@ pub enum OutputKind {
 impl SessionSummary {
     /// The name of the project folder, or its whole path when it has no name.
     pub fn project_name(&self) -> &str {
-        Path::new(&self.project_path)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(&self.project_path)
+        folder_name(&self.project_path)
     }
+}
+
+/// The name of the folder at `path`, or the whole path when it has no name.
+pub fn folder_name(path: &str) -> &str {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path)
 }
 
 /// The state of the sessions slice, shared by the new-session form and the session list. At most
@@ -100,7 +105,7 @@ pub struct SessionsState {
 }
 
 impl SessionsState {
-    /// Whether a start waits for the runner. The Start button stays off while it does.
+    /// Whether a start waits for the runner. The send button stays off while it does.
     pub fn is_starting(&self) -> bool {
         self.starting.is_some()
     }
@@ -558,6 +563,11 @@ mod tests {
         let session = summary(started_result("s1"), params_in("/projects/hexe"));
 
         assert_eq!(session.project_name(), "hexe");
+    }
+
+    #[test]
+    fn folder_name_ignores_a_trailing_slash() {
+        assert_eq!(folder_name("/projects/hexe/"), "hexe");
     }
 
     #[test]

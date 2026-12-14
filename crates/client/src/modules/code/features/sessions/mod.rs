@@ -14,11 +14,13 @@ use view::{NewSessionView, SessionOutputView};
 pub use view::{SessionListView, SessionsPaneView};
 
 /// The session list and the main pane, which share one state and start sessions on `runner`.
+/// Also binds the keys of the slice.
 pub fn views(
     runner: Entity<Endpoint>,
     cx: &mut App,
 ) -> (Entity<SessionListView>, Entity<SessionsPaneView>) {
     let state = cx.new(|_| SessionsState::default());
+    view::bind_keys(state.clone(), cx);
     let list = cx.new(|cx| SessionListView::new(state.clone(), cx));
     let form = cx.new(|cx| NewSessionView::new(state.clone(), runner, cx));
     let output = cx.new(|cx| SessionOutputView::new(state.clone(), cx));

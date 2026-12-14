@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    Action, AnyElement, App, AsyncApp, ClickEvent, Context, Entity, FocusHandle, FontWeight,
-    IntoElement, PathPromptOptions, Pixels, Render, SharedString, Window, div, prelude::*, px,
+    Action, AnyElement, App, AsyncApp, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight,
+    Hsla, IntoElement, KeyBinding, PathPromptOptions, Pixels, Render, SharedString, Window, div,
+    prelude::*, px,
 };
 use hexe_shared::RUNNER_NAME;
 use hexe_shared::protocol::sessions::SessionStartParams;
@@ -16,15 +17,48 @@ use super::actions::{ChooseProjectFolder, ShowNewSessionForm, ShowSession, Start
 use super::handler::{self, SessionEvents, StartError, StartedSession};
 use super::state::{
     OutputEntry, OutputKind, SLOW_START_AFTER, SessionStatus, SessionSummary, SessionsState,
-    StartId,
+    StartId, folder_name,
 };
 use crate::rpc::Endpoint;
 
-/// The widest the new-session form gets.
-const FORM_WIDTH: Pixels = px(560.);
+/// The widest the composer and the output of a session get.
+const CONTENT_WIDTH: Pixels = px(720.);
 
 /// The tallest the first message field gets before its text scrolls.
 const PROMPT_MAX_HEIGHT: Pixels = px(240.);
+
+/// The key context of the new-session form, where secondary-enter starts the session.
+const NEW_SESSION_CONTEXT: &str = "CodeNewSession";
+
+/// The keys that show the new-session form, as the platform writes them.
+const NEW_SESSION_KEYS: &str = if cfg!(target_os = "macos") {
+    "⌘N"
+} else {
+    "Ctrl N"
+};
+
+/// The keys that start the session from the composer, as the platform writes them.
+const START_SESSION_KEYS: &str = if cfg!(target_os = "macos") {
+    "⌘↵"
+} else {
+    "Ctrl ↵"
+};
+
+/// Binds secondary-n to show the new-session form from anywhere in the window, and
+/// secondary-enter to start the session from the form. The form shows through an app-level
+/// handler, so the shortcut works wherever the focus is.
+pub fn bind_keys(state: Entity<SessionsState>, cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("secondary-n", ShowNewSessionForm, None),
+        KeyBinding::new("secondary-enter", StartSession, Some(NEW_SESSION_CONTEXT)),
+    ]);
+    cx.on_action(move |_: &ShowNewSessionForm, cx| {
+        state.update(cx, |state, cx| {
+            state.select(None);
+            cx.notify();
+        })
+    });
+}
 
 /// The form that starts a session: a project folder and a first message.
 #[derive(Debug)]
@@ -33,6 +67,7 @@ pub struct NewSessionView {
     runner: Entity<Endpoint>,
     project_path: Entity<InputState>,
     prompt: Entity<TextareaState>,
+    folder_picker_open: bool,
     focus_handle: FocusHandle,
 }
 
@@ -49,6 +84,7 @@ impl NewSessionView {
             runner,
             project_path: cx.new(InputState::new),
             prompt: cx.new(TextareaState::new),
+            folder_picker_open: false,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -110,14 +146,15 @@ impl NewSessionView {
         .detach();
     }
 
-    /// Opens the system dialog for folders and puts the chosen folder in the form. Shows the
-    /// error when the dialog cannot open.
+    /// Closes the folder picker, opens the system dialog for folders and puts the chosen folder
+    /// in the form. Shows the error when the dialog cannot open.
     fn choose_project_folder(
         &mut self,
         _: &ChooseProjectFolder,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.set_folder_picker_open(false, cx);
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -133,6 +170,12 @@ impl NewSessionView {
                 .ok();
         })
         .detach();
+    }
+
+    /// Opens or closes the popover that picks the project folder.
+    fn set_folder_picker_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.folder_picker_open = open;
+        cx.notify();
     }
 
     /// Changes the shared state and redraws its views.
@@ -157,58 +200,102 @@ impl NewSessionView {
         move |_, window, cx| focus_handle.dispatch_action(&action, window, cx)
     }
 
-    /// The project folder field: a text input and the button that opens the folder dialog.
-    fn project_path_field(&self) -> impl IntoElement {
-        Field::new()
-            .child(FieldLabel::new().child("Project folder"))
+    /// The chip that shows the project folder and opens the folder picker.
+    fn folder_chip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        let label = folder_chip_label(&self.project_path.read(cx).text());
+        Popover::new()
+            .id("project-folder")
+            .open(self.folder_picker_open)
+            .on_open_change(move |open, _, cx| {
+                view.update(cx, |view, cx| view.set_folder_picker_open(open, cx))
+            })
+            .trigger(
+                Button::new()
+                    .id("project-folder-chip")
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Small)
+                    .rounded_full()
+                    .expanded(self.folder_picker_open)
+                    .icon_start(IconName::Folder)
+                    .child(label),
+            )
             .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        Input::new()
-                            .id("project-path")
-                            .state(&self.project_path)
-                            .placeholder("/path/to/project")
-                            .flex_1(),
-                    )
-                    .child(
-                        Button::new()
-                            .id("choose-project-folder")
-                            .variant(ButtonVariant::Outline)
-                            .icon_start(IconName::FolderOpen)
-                            .on_click(self.dispatch(ChooseProjectFolder))
-                            .child("Choose"),
-                    ),
+                PopoverContent::new()
+                    .align(PopoverAlign::Start)
+                    .w(px(400.))
+                    .child(PopoverTitle::new().child("Project folder"))
+                    .child(self.folder_picker()),
             )
     }
 
-    /// The first message field.
-    fn prompt_field(&self) -> impl IntoElement {
-        Field::new()
-            .child(FieldLabel::new().child("First message"))
+    /// The content of the folder picker: a text input for the path and the button that opens
+    /// the folder dialog.
+    fn folder_picker(&self) -> impl IntoElement {
+        div()
+            .flex()
+            .gap_2()
             .child(
-                Textarea::new()
+                Input::new()
+                    .id("project-path")
+                    .state(&self.project_path)
+                    .placeholder("/path/to/project")
+                    .flex_1(),
+            )
+            .child(
+                Button::new()
+                    .id("choose-project-folder")
+                    .variant(ButtonVariant::Outline)
+                    .icon_start(IconName::FolderOpen)
+                    .on_click(self.dispatch(ChooseProjectFolder))
+                    .child("Choose…"),
+            )
+    }
+
+    /// The box with the first message and the button that starts the session.
+    fn composer(&self, is_starting: bool) -> impl IntoElement {
+        InputGroup::new()
+            .child(
+                InputGroupTextarea::new()
                     .id("prompt")
                     .state(&self.prompt)
                     .placeholder("What should Claude Code do?")
+                    .p_3()
                     .max_h(PROMPT_MAX_HEIGHT),
+            )
+            .child(
+                InputGroupAddon::new()
+                    .align(InputGroupAddonAlign::BlockEnd)
+                    .child(Kbd::new().ml_auto().child(START_SESSION_KEYS))
+                    .child(self.start_button(is_starting)),
             )
     }
 
     /// The button that starts the session, with a spinner while the runner starts it.
     fn start_button(&self, is_starting: bool) -> impl IntoElement {
-        let button = Button::new()
+        let content = if is_starting {
+            Spinner::new().into_any_element()
+        } else {
+            Icon::new(IconName::ArrowUp).into_any_element()
+        };
+        InputGroupButton::new()
             .id("start-session")
+            .size(InputGroupButtonSize::IconSmall)
+            .variant(ButtonVariant::Primary)
+            .rounded_full()
             .disabled(is_starting)
             .on_click(self.dispatch(StartSession))
-            .child("Start session");
-        if is_starting {
-            button.spinner_start(Spinner::new())
-        } else {
-            button.icon_start(IconName::SquareTerminal)
-        }
+            .child(content)
     }
+}
+
+/// The label of the project folder chip: the name of the folder in `path`, or a call to choose
+/// one while `path` is blank.
+fn folder_chip_label(path: &str) -> String {
+    if path.trim().is_empty() {
+        return "Choose folder".to_owned();
+    }
+    folder_name(path).to_owned()
 }
 
 /// Ends `start` on `state` with the runner's answer, and hands back the events of the session it
@@ -300,7 +387,7 @@ fn slow_start_alert() -> impl IntoElement {
         .icon(Icon::new(IconName::Clock))
         .title(format!("Still waiting for {RUNNER_NAME}"))
         .description(format!(
-            "{RUNNER_NAME} has not answered for {} seconds. The session shows in the sidebar once it starts. Start stays off until then, because a new start would wait behind this one and could start the same session twice.",
+            "{RUNNER_NAME} has not answered for {} seconds. The session shows in the sidebar once it starts. Sending stays off until then, because a new start would wait behind this one and could start the same session twice.",
             SLOW_START_AFTER.as_secs()
         ))
 }
@@ -319,38 +406,42 @@ impl Render for NewSessionView {
         let state = self.state.read(cx);
         let (is_starting, is_slow, error) =
             (state.is_starting(), state.is_slow(), state.error.clone());
-        let theme = cx.theme();
+        let heading = div()
+            .text_center()
+            .text_size(cx.theme().text_3xl)
+            .font_weight(FontWeight::SEMIBOLD)
+            .child("Let's ship something");
         div()
             .track_focus(&self.focus_handle)
+            .key_context(NEW_SESSION_CONTEXT)
             .on_action(cx.listener(Self::start_session))
             .on_action(cx.listener(Self::choose_project_folder))
             .id("new-session")
             .size_full()
             .overflow_y_scroll()
             .flex()
-            .justify_center()
+            .flex_col()
+            .items_center()
             .p_8()
             .child(
                 div()
+                    .my_auto()
                     .flex()
                     .flex_col()
                     .gap_6()
                     .w_full()
-                    .max_w(FORM_WIDTH)
+                    .max_w(CONTENT_WIDTH)
+                    .child(heading)
                     .child(
                         div()
-                            .text_size(theme.text_lg)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Start a session"),
-                    )
-                    .child(
-                        FieldGroup::new()
-                            .child(self.project_path_field())
-                            .child(self.prompt_field()),
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(div().flex().child(self.folder_chip(cx)))
+                            .child(self.composer(is_starting)),
                     )
                     .children(is_slow.then(slow_start_alert))
-                    .children(error.map(error_alert))
-                    .child(div().flex().child(self.start_button(is_starting))),
+                    .children(error.map(error_alert)),
             )
     }
 }
@@ -382,19 +473,6 @@ impl SessionListView {
         });
     }
 
-    /// Shows the new-session form in the main pane.
-    fn show_new_session_form(
-        &mut self,
-        _: &ShowNewSessionForm,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.state.update(cx, |state, cx| {
-            state.select(None);
-            cx.notify();
-        });
-    }
-
     /// A click handler that dispatches `action` to this view.
     fn dispatch<A: Action>(
         &self,
@@ -416,21 +494,24 @@ impl SessionListView {
             .into_any_element()
     }
 
-    /// The button that shows the new-session form.
+    /// The row that shows the new-session form, with its shortcut.
     fn new_session_button(&self) -> impl IntoElement {
-        SidebarGroupAction::new()
+        SidebarMenuButton::new()
             .id("show-new-session-form")
             .on_click(self.dispatch(ShowNewSessionForm))
             .child(Icon::new(IconName::Plus))
+            .child(div().flex_1().child("New Session"))
+            .child(Kbd::new().child(NEW_SESSION_KEYS))
     }
 }
 
-/// The sidebar button of a session: the project name, with the first message below it.
+/// The sidebar button of a session: its status, and the project name with the first message
+/// below it.
 fn session_item(session: &SessionSummary, cx: &App) -> SidebarMenuButton {
     SidebarMenuButton::new()
         .id(SharedString::from(format!("session-{}", session.id)))
         .size(SidebarMenuButtonSize::Large)
-        .child(Icon::new(IconName::SquareTerminal))
+        .child(status_marker(session, cx))
         .child(
             div()
                 .flex()
@@ -445,6 +526,34 @@ fn session_item(session: &SessionSummary, cx: &App) -> SidebarMenuButton {
                         .child(first_line(&session.prompt)),
                 ),
         )
+}
+
+/// A spinner while the session runs, a muted dot once it ended well, and a red dot when it
+/// failed, was stopped or lost its runner.
+fn status_marker(session: &SessionSummary, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    match session.status {
+        SessionStatus::Running => Spinner::new()
+            .id(SharedString::from(format!(
+                "session-spinner-{}",
+                session.id
+            )))
+            .into_any_element(),
+        SessionStatus::Exited(Some(0)) => status_dot(theme.muted_foreground),
+        SessionStatus::Exited(_) | SessionStatus::Disconnected => status_dot(theme.destructive),
+    }
+}
+
+/// A small dot of `color`, centered in the space of an icon.
+fn status_dot(color: Hsla) -> AnyElement {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size_4()
+        .child(div().size_1p5().rounded_full().bg(color))
+        .into_any_element()
 }
 
 /// The first line of `text` that is not blank, trimmed.
@@ -477,15 +586,16 @@ impl Render for SessionListView {
         div()
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::show_session))
-            .on_action(cx.listener(Self::show_new_session_form))
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
+            .child(SidebarHeader::new().child(
+                SidebarMenu::new().child(SidebarMenuItem::new().child(self.new_session_button())),
+            ))
             .child(
                 SidebarContent::new().child(
                     SidebarGroup::new()
-                        .action(self.new_session_button())
                         .child(SidebarGroupLabel::new().child("Sessions"))
                         .child(SidebarMenu::new().children(items))
                         .children(empty),
@@ -566,10 +676,14 @@ impl Render for SessionOutputView {
         let Some(session) = self.state.read(cx).selected_session() else {
             return div().into_any_element();
         };
-        let rows: Vec<_> = session
-            .output
-            .iter()
-            .map(|entry| MessageScrollerItem::new().child(output_row(entry, cx)))
+        let prompt = MessageScrollerItem::new().child(prompt_message(&session.prompt));
+        let rows: Vec<_> = std::iter::once(prompt)
+            .chain(
+                session
+                    .output
+                    .iter()
+                    .map(|entry| MessageScrollerItem::new().child(output_row(entry, cx))),
+            )
             .chain(end_alert(session.status).map(|alert| MessageScrollerItem::new().child(alert)))
             .collect();
         div()
@@ -581,7 +695,15 @@ impl Render for SessionOutputView {
                 div().flex_1().min_h_0().child(
                     MessageScroller::new()
                         .state(&scroller)
-                        .child(MessageScrollerContent::new().p_6().gap_3().children(rows))
+                        .child(
+                            MessageScrollerContent::new()
+                                .w_full()
+                                .max_w(CONTENT_WIDTH)
+                                .mx_auto()
+                                .p_6()
+                                .gap_3()
+                                .children(rows),
+                        )
                         .child(MessageScrollerButton::new()),
                 ),
             )
@@ -589,8 +711,7 @@ impl Render for SessionOutputView {
     }
 }
 
-/// The header of a session's output: the project name and the first message, and whether the
-/// session still runs.
+/// The header of a session's output: the project name, and whether the session still runs.
 fn session_header(session: &SessionSummary, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     div()
@@ -604,23 +725,11 @@ fn session_header(session: &SessionSummary, cx: &App) -> impl IntoElement {
         .border_color(theme.border)
         .child(
             div()
-                .flex()
-                .flex_col()
                 .flex_1()
                 .min_w_0()
-                .child(
-                    div()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(session.project_name().to_owned()),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(theme.text_xs)
-                        .text_color(theme.muted_foreground)
-                        .child(first_line(&session.prompt)),
-                ),
+                .truncate()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(session.project_name().to_owned()),
         )
         .child(status_badge(session.status))
 }
@@ -639,23 +748,55 @@ fn status_badge(status: SessionStatus) -> Badge {
     }
 }
 
+/// The first message of a session, as the user's message at the end of the conversation.
+fn prompt_message(prompt: &str) -> impl IntoElement {
+    Message::new().align(MessageAlign::End).child(
+        Bubble::new()
+            .align(BubbleAlign::End)
+            .variant(BubbleVariant::Secondary)
+            .child(BubbleContent::new().child(prompt.to_owned())),
+    )
+}
+
 /// One entry of a session's output. Subagent entries are indented below the main agent's.
 fn output_row(entry: &OutputEntry, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
-    let row = div().text_size(theme.text_sm).child(entry.text.clone());
+    let text = entry.text.clone();
     let row = match entry.kind {
-        OutputKind::Message => row,
-        OutputKind::ToolCall => row
-            .font_family(theme.font_mono.clone())
-            .text_color(theme.muted_foreground),
-        OutputKind::Notice => row.text_color(theme.muted_foreground),
-        OutputKind::Error => row.text_color(theme.destructive),
+        OutputKind::Message => div().text_size(theme.text_sm).child(text),
+        OutputKind::ToolCall => tool_call_row(text, theme),
+        OutputKind::Notice => div()
+            .text_size(theme.text_xs)
+            .text_color(theme.muted_foreground)
+            .child(text),
+        OutputKind::Error => div()
+            .text_size(theme.text_sm)
+            .text_color(theme.destructive)
+            .child(text),
     };
     if entry.from_subagent {
         row.ml_4().pl_3().border_l_2().border_color(theme.border)
     } else {
         row
     }
+}
+
+/// A compact muted row in the mono font with a terminal icon, for a tool call.
+fn tool_call_row(text: String, theme: &Theme) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap_2()
+        .text_size(theme.text_xs)
+        .font_family(theme.font_mono.clone())
+        .text_color(theme.muted_foreground)
+        .child(
+            Icon::new(IconName::Terminal)
+                .size_3p5()
+                .flex_none()
+                .mt_0p5(),
+        )
+        .child(div().min_w_0().child(text))
 }
 
 /// The alert at the end of the output that says how the session ended, or `None` while it runs.
@@ -716,6 +857,16 @@ mod tests {
     #[test]
     fn end_text_is_none_while_the_session_runs() {
         assert_eq!(end_text(SessionStatus::Running), None);
+    }
+
+    #[test]
+    fn folder_chip_label_is_the_name_of_the_folder() {
+        assert_eq!(folder_chip_label("/projects/hexe"), "hexe");
+    }
+
+    #[test]
+    fn folder_chip_label_asks_for_a_folder_while_the_path_is_blank() {
+        assert_eq!(folder_chip_label("  "), "Choose folder");
     }
 
     #[test]
