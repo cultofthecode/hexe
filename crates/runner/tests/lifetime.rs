@@ -220,7 +220,7 @@ async fn runner_that_stops_when_unused_exits_after_the_client_leaves_during_a_qu
 }
 
 #[tokio::test]
-async fn runner_that_stops_when_unused_keeps_counting_a_client_whose_line_cannot_be_read() {
+async fn runner_that_stops_when_unused_keeps_counting_a_client_whose_line_is_not_utf8() {
     let base = temp_dir();
     let mut process = start_runner_process(&base).await;
     let project = base.join("project");

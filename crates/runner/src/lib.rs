@@ -7,6 +7,7 @@ mod features;
 mod rpc;
 mod socket;
 
+use std::io::ErrorKind;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -84,7 +85,7 @@ async fn wait_after_accept_error(error: &std::io::Error) {
 /// stopped sending, so it cannot make the runner keep ever more lines in memory, and it never
 /// gets a stream with gaps.
 /// `connected` counts the client until it stops sending, so a client that has quit does not keep
-/// the runner running while a session it started sends no events. When a line cannot be read, it
+/// the runner running while a session it started sends no events. When a line is not UTF-8, it
 /// counts the client until the writer ends.
 async fn handle_connection(connection: UnixStream, sessions: Sessions, connected: Connected) {
     let (reader, writer) = connection.into_split();
@@ -120,7 +121,9 @@ async fn stop_writer(mut writing: JoinHandle<()>, stop: oneshot::Sender<()>) {
 
 /// Answers each request line until the client stops sending, a line cannot be read or the
 /// connection can no longer be written to. Then it drops `outgoing`, so the writer ends once the
-/// last notification is written. Returns true only when the client stopped sending.
+/// last notification is written. Returns true when the client stopped sending, also when reading
+/// failed because it has gone, for example with `ConnectionReset` after it closed with lines it
+/// had not read. Returns false for a line that is not UTF-8.
 async fn answer_requests(
     reader: OwnedReadHalf,
     sessions: &Sessions,
@@ -133,7 +136,7 @@ async fn answer_requests(
         let line = match lines.next_line().await {
             Ok(Some(line)) => line,
             Ok(None) => return true,
-            Err(_) => return false,
+            Err(error) => return error.kind() != ErrorKind::InvalidData,
         };
         if !answer(&line, sessions, lifetime, &outgoing, overflow).await {
             return false;
