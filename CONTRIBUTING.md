@@ -16,7 +16,7 @@ Read the project context files before you write or change code:
 
 The Cargo workspace has three crates, split by process:
 
-- **`crates/shared`** (`hexe-shared`): The wire contract. The JSON-RPC 2.0 envelope (`jsonrpc.rs`), the protocol types (`protocol.rs`) and suite-wide constants (`lib.rs`).
+- **`crates/shared`** (`hexe-shared`): The wire contract. The JSON-RPC 2.0 envelope (`jsonrpc.rs`), the protocol types (`protocol/`, one file per slice) and suite-wide constants (`lib.rs`).
 - **`crates/runner`** (`hexe-runner`): Hexe Runner. The connection loop (`lib.rs`), the local socket (`socket.rs`), request routing (`rpc.rs`) and the binary (`main.rs`). End-to-end tests live in `crates/runner/tests/`.
 - **`crates/client`** (`hexe-client`): The client application (`main.rs`) and the local runner process (`local_runner.rs`).
 

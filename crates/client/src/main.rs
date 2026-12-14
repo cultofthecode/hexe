@@ -1,55 +1,53 @@
+//! The Hexe desktop app: one GPUI window with the module rail, connected to the local runner.
+
+mod features;
 mod local_runner;
+mod modules;
+mod rpc;
+mod shell;
 
-use std::error::Error;
+use features::settings;
+use gpui::{App, Application, Entity};
 
-use hexe_shared::APP_NAME;
-use hexe_shared::jsonrpc::{Request, RequestId, Response};
-use hexe_shared::protocol::{INITIALIZE, InitializeParams, InitializeResult, PROTOCOL_VERSION};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
-    let socket_path = local_runner::socket_path()?;
-    let _local_runner = local_runner::ensure_running(&socket_path).await?;
-    let mut connection = BufReader::new(local_runner::connect(&socket_path).await?);
-    let result = initialize(&mut connection).await?;
-    println!(
-        "Connected to {} at {} (protocol v{})",
-        result.server_name,
-        socket_path.display(),
-        result.protocol_version
-    );
-    Ok(())
+/// Starts the runtime for runner I/O, loads the settings, connects to the local runner in the
+/// background and opens the window.
+fn main() {
+    Application::new()
+        .with_assets(rustcn::Assets)
+        .run(|cx: &mut App| {
+            rustcn::init(cx);
+            rpc::init(cx);
+            settings::init(cx);
+            shell::quit_on_termination_signal(cx);
+            let runner = rpc::Endpoint::local_runner(settings::keep_runner_running(cx), cx);
+            follow_keep_runner_running(runner.clone(), cx);
+            tell_runner_on_quit(cx);
+            shell::open_window(
+                modules::all(&runner, cx),
+                settings::rail_button(cx),
+                runner,
+                cx,
+            );
+            cx.activate(true);
+        });
 }
 
-/// Performs the protocol handshake with the runner.
-async fn initialize(
-    connection: &mut BufReader<UnixStream>,
-) -> Result<InitializeResult, Box<dyn Error>> {
-    let params = InitializeParams {
-        protocol_version: PROTOCOL_VERSION,
-        client_name: format!("{APP_NAME} client"),
-    };
-    let request = Request::new(
-        RequestId::Number(1),
-        INITIALIZE,
-        serde_json::to_value(params)?,
-    );
-    let response = call(connection, &request).await?;
-    Ok(serde_json::from_value(response.into_result()?)?)
+/// Tells `runner` each time the setting "Keep Hexe Runner running after the app closes" changes.
+fn follow_keep_runner_running(runner: Entity<rpc::Endpoint>, cx: &mut App) {
+    settings::observe_keep_runner_running(cx, move |keep_running, cx| {
+        runner.update(cx, |runner, cx| runner.set_keep_running(keep_running, cx));
+    });
 }
 
-/// Sends a request as one line and reads the next line as its response.
-async fn call(
-    connection: &mut BufReader<UnixStream>,
-    request: &Request,
-) -> Result<Response, Box<dyn Error>> {
-    let line = serde_json::to_string(request)? + "\n";
-    connection.get_mut().write_all(line.as_bytes()).await?;
-    let mut reply = String::new();
-    if connection.read_line(&mut reply).await? == 0 {
-        return Err("runner closed the connection".into());
-    }
-    Ok(serde_json::from_str(&reply)?)
+/// When the app quits, sends the saved value of "Keep Hexe Runner running after the app closes" to
+/// the local runner and waits for the answer. The app that quits last thus leaves the value saved
+/// last, also when another instance changed it, and a change made just before the quit is not
+/// lost.
+fn tell_runner_on_quit(cx: &mut App) {
+    cx.on_app_quit(|cx| {
+        let keep_running = settings::saved_keep_runner_running(cx);
+        rpc::tell_local_runner_on_quit(keep_running, cx);
+        async {}
+    })
+    .detach();
 }
