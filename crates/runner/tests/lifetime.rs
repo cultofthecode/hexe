@@ -253,3 +253,29 @@ async fn runner_that_stops_when_unused_stops_counting_a_client_that_half_closes(
     assert!(status.success());
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+/// On Linux, a client that closes with lines it has not read makes the runner's next read fail
+/// with `ConnectionReset` instead of reaching the end.
+#[tokio::test]
+async fn runner_that_stops_when_unused_exits_after_the_client_leaves_without_reading_its_last_line()
+{
+    let base = temp_dir();
+    let mut process = start_runner_process(&base).await;
+    let project = base.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut connection = connect(&base).await;
+    start_session_and_wait_until_started(&mut connection, &project).await;
+    let unknown = json!({"jsonrpc": "2.0", "id": 2, "method": "unknown/method"});
+    connection
+        .get_mut()
+        .write_all(format!("{unknown}\n").as_bytes())
+        .await
+        .unwrap();
+    connection.get_ref().readable().await.unwrap();
+
+    drop(connection);
+    let status = timeout(WAIT_LIMIT, process.wait()).await.unwrap().unwrap();
+
+    assert!(status.success());
+    std::fs::remove_dir_all(&base).unwrap();
+}
