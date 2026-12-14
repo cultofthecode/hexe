@@ -6,8 +6,9 @@ mod runner_status;
 use std::fmt::Debug;
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, FontWeight, IntoElement, KeyBinding, Pixels, Render,
-    SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
+    AnyElement, AnyView, App, Bounds, Context, Entity, FontWeight, IntoElement, KeyBinding, Pixels,
+    Render, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*,
+    px, size,
 };
 use hexe_shared::APP_NAME;
 use rustcn::prelude::*;
@@ -44,12 +45,17 @@ pub trait Module: Debug {
     fn main_pane(&self, window: &mut Window, cx: &mut App) -> AnyElement;
 }
 
-/// Opens the app window with `modules` on the rail and the status of `runner`. Closing the
-/// window or cmd-q / ctrl-q quits the app.
-pub fn open_window(modules: Vec<Box<dyn Module>>, runner: Entity<Endpoint>, cx: &mut App) {
+/// Opens the app window with `modules` on the rail, `rail_footer` at the bottom of the rail and
+/// the status of `runner`. Closing the window or cmd-q / ctrl-q quits the app.
+pub fn open_window(
+    modules: Vec<Box<dyn Module>>,
+    rail_footer: AnyView,
+    runner: Entity<Endpoint>,
+    cx: &mut App,
+) {
     bind_keys(cx);
     cx.open_window(window_options(cx), |_, cx| {
-        cx.new(|cx| Shell::new(modules, runner, cx))
+        cx.new(|cx| Shell::new(modules, rail_footer, runner, cx))
     })
     .expect("cannot open the window");
     cx.on_window_closed(|cx| cx.quit()).detach();
@@ -135,6 +141,7 @@ fn window_options(cx: &App) -> WindowOptions {
 #[derive(Debug)]
 struct Shell {
     modules: Vec<Box<dyn Module>>,
+    rail_footer: AnyView,
     active: usize,
     sidebar_open: bool,
     runner: Entity<Endpoint>,
@@ -144,12 +151,14 @@ impl Shell {
     /// Shows the first module and redraws whenever the runner's status changes.
     fn new(
         modules: Vec<Box<dyn Module>>,
+        rail_footer: AnyView,
         runner: Entity<Endpoint>,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&runner, |_, _, cx| cx.notify()).detach();
         Self {
             modules,
+            rail_footer,
             active: 0,
             sidebar_open: true,
             runner,
@@ -168,7 +177,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// The narrow column with one button per module.
+    /// The narrow column with one button per module, and the rail footer at the bottom.
     fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let buttons: Vec<_> = (0..self.modules.len())
             .map(|index| self.rail_button(index, cx))
@@ -182,6 +191,7 @@ impl Shell {
                 SidebarContent::new()
                     .child(SidebarGroup::new().child(SidebarMenu::new().children(buttons))),
             )
+            .child(SidebarFooter::new().child(self.rail_footer.clone()))
     }
 
     /// The rail button of the module at `index`, with its name in a tooltip.

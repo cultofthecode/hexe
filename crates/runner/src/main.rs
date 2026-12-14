@@ -1,3 +1,4 @@
+use hexe_shared::STOP_WHEN_UNUSED_FLAG;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 #[tokio::main]
@@ -6,8 +7,14 @@ async fn main() -> std::io::Result<()> {
     let listener = hexe_runner::bind(&path)?;
     let terminate = signal(SignalKind::terminate())?;
     let hangup = signal(SignalKind::hangup())?;
+    let keep_running = !std::env::args().any(|arg| arg == STOP_WHEN_UNUSED_FLAG);
     println!("Listening on {}", path.display());
-    hexe_runner::serve(listener, shutdown_requested(terminate, hangup)).await;
+    hexe_runner::serve(
+        listener,
+        keep_running,
+        shutdown_requested(terminate, hangup),
+    )
+    .await;
     Ok(())
 }
 

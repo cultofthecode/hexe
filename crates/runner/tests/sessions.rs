@@ -89,7 +89,7 @@ impl RunnerProcess {
 fn start_runner() -> PathBuf {
     let path = temp_dir().join("runner.sock");
     let listener = hexe_runner::bind(&path).unwrap();
-    tokio::spawn(hexe_runner::serve(listener, std::future::pending()));
+    tokio::spawn(hexe_runner::serve(listener, true, std::future::pending()));
     path
 }
 

@@ -6,12 +6,15 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::Path;
 use std::time::Duration;
 use std::{fmt, io, thread};
 
-use gpui::{App, AppContext, Entity, Global, SharedString};
-use hexe_shared::jsonrpc::{ErrorObject, Request, RequestId, Response};
-use hexe_shared::protocol::{INITIALIZE, InitializeParams, InitializeResult, PROTOCOL_VERSION};
+use gpui::{App, AppContext, Context, Entity, Global, SharedString};
+use hexe_shared::jsonrpc::{ErrorObject, METHOD_NOT_FOUND, Request, RequestId, Response};
+use hexe_shared::protocol::{
+    INITIALIZE, InitializeParams, InitializeResult, PROTOCOL_VERSION, UNSUPPORTED_PROTOCOL_VERSION,
+};
 use hexe_shared::{APP_NAME, RUNNER_NAME};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -21,10 +24,13 @@ use tokio::net::UnixStream;
 use tokio::runtime::{Builder, Handle};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::local_runner::{self, StartedRunner};
+use crate::local_runner;
 
 /// How long the client waits for the runner to answer `initialize`.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the app waits at quit for the local runner to take its `keepRunning` value.
+const QUIT_TELL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The tokio runtime that does the runner I/O of the whole app, on a thread of its own. It is a
 /// GPUI global, installed by [`init`], and it stops when it is dropped.
@@ -95,15 +101,18 @@ pub struct Endpoint {
     name: SharedString,
     status: EndpointStatus,
     connection: Option<Connection>,
+    keep_running: bool,
 }
 
 impl Endpoint {
-    /// The local runner. Starts it when none is running and connects to it in the background. A
-    /// runner the client started is stopped when the app quits.
-    pub fn local_runner(cx: &mut App) -> Entity<Self> {
-        let endpoint = cx.new(|_| Self::connecting(RUNNER_NAME));
-        let started = StartedRunner::stopped_on_quit(cx);
-        let connecting = cx.global::<Runtime>().spawn(connect_local_runner(started));
+    /// The local runner. Starts it when none is running and connects to it in the background.
+    /// `keep_running` says whether the runner keeps running when no client is connected, for
+    /// example after the app closes. The runner learns it once connected.
+    pub fn local_runner(keep_running: bool, cx: &mut App) -> Entity<Self> {
+        let endpoint = cx.new(|_| Self::connecting(RUNNER_NAME, keep_running));
+        let connecting = cx
+            .global::<Runtime>()
+            .spawn(connect_local_runner(keep_running));
         let target = endpoint.clone();
         cx.spawn(async move |cx| {
             let outcome = connecting.await.unwrap_or_else(|_| Err(runtime_stopped()));
@@ -129,12 +138,39 @@ impl Endpoint {
         self.connection.as_ref()
     }
 
+    /// Changes whether the runner keeps running when no client is connected, and tells the
+    /// runner if it is connected. The runner applies it when its last client disconnects.
+    pub fn set_keep_running(&mut self, keep_running: bool, cx: &mut Context<Self>) {
+        self.keep_running = keep_running;
+        self.send_keep_running(cx);
+    }
+
+    /// Tells the connected runner whether to keep running, in the background.
+    fn send_keep_running(&self, cx: &mut App) {
+        if let Some(call) = self.keep_running_call() {
+            cx.spawn(async move |_| call.await).detach();
+        }
+    }
+
+    /// The call that tells the connected runner whether to keep running, or `None` when no
+    /// runner is connected. A failure is only logged: the runner then keeps its previous setting.
+    fn keep_running_call(&self) -> Option<impl Future<Output = ()> + use<>> {
+        let connection = self.connection.clone()?;
+        let keep_running = self.keep_running;
+        Some(async move {
+            if let Err(error) = local_runner::set_keep_running(&connection, keep_running).await {
+                eprintln!("cannot tell {RUNNER_NAME} whether to keep running: {error}");
+            }
+        })
+    }
+
     /// A new endpoint that is not connected yet.
-    fn connecting(name: impl Into<SharedString>) -> Self {
+    fn connecting(name: impl Into<SharedString>, keep_running: bool) -> Self {
         Self {
             name: name.into(),
             status: EndpointStatus::Connecting,
             connection: None,
+            keep_running,
         }
     }
 
@@ -151,30 +187,124 @@ impl Endpoint {
     }
 }
 
-/// Starts the local runner if needed, keeping it in `started`, connects to it and performs the
-/// handshake. Runs on the [`Runtime`].
-async fn connect_local_runner(started: StartedRunner) -> io::Result<Connection> {
-    let socket = local_runner::socket_path()?;
-    local_runner::ensure_running(&socket, &started).await?;
-    let connection = Connection::open(local_runner::connect(&socket).await?);
-    handshake(&connection).await?;
-    Ok(connection)
+/// Tells the local runner, over a connection of its own, whether to keep running, and blocks
+/// until it answers or [`QUIT_TELL_TIMEOUT`] has passed. The app calls it when it quits: GPUI
+/// waits only briefly for quit tasks, and the endpoint may not be connected yet. Does nothing
+/// when no runner listens. A failure is only logged: the runner then keeps its previous value.
+pub fn tell_local_runner_on_quit(keep_running: bool, cx: &App) {
+    let telling = cx.global::<Runtime>().spawn(async move {
+        let socket = local_runner::socket_path()?;
+        tokio::time::timeout(
+            QUIT_TELL_TIMEOUT,
+            local_runner::tell_keep_running(&socket, keep_running),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no answer in time"))?
+    });
+    match telling.blocking_recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) if is_worth_retrying(&error) => {}
+        Ok(Err(error)) => eprintln!("cannot tell {RUNNER_NAME} whether to keep running: {error}"),
+        Err(_) => eprintln!("{}", runtime_stopped()),
+    }
 }
 
-/// Performs the `initialize` handshake, giving up after [`HANDSHAKE_TIMEOUT`].
-async fn handshake(connection: &Connection) -> io::Result<InitializeResult> {
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, connection.initialize())
+/// Starts the local runner if needed, connects to it and performs the handshake. Runs on the
+/// [`Runtime`].
+async fn connect_local_runner(keep_running: bool) -> io::Result<Connection> {
+    let socket = local_runner::socket_path()?;
+    connect_with_retry(&socket, keep_running).await
+}
+
+/// Connects to the runner at `socket`, and tries once more after a failure that a new runner can
+/// fix. A runner that stops because it was unused can accept the probe of
+/// [`local_runner::ensure_running`] and then close before the handshake. A runner this client
+/// cannot talk to is stopped. In both cases the second try finds no runner and starts a new one.
+async fn connect_with_retry(socket: &Path, keep_running: bool) -> io::Result<Connection> {
+    match connect_once(socket, keep_running).await {
+        Err(error) if is_worth_retrying(&error) => connect_once(socket, keep_running).await,
+        outcome => outcome,
+    }
+}
+
+/// Starts the runner at `socket` if needed, connects to it, performs the handshake and tells it
+/// whether to keep running. A runner from another version of Hexe is left alone, because another
+/// app may use it; the error tells the user how to stop it.
+async fn connect_once(socket: &Path, keep_running: bool) -> io::Result<Connection> {
+    local_runner::ensure_running(socket, keep_running).await?;
+    let stream = local_runner::connect(socket).await?;
+    let runner = local_runner::peer_pid(&stream);
+    let connection = Connection::open(stream);
+    match introduce(&connection, keep_running).await? {
+        Ok(()) => Ok(connection),
+        Err(CallError::Rpc(error)) if is_outdated(&error) => Err(outdated(runner, &error)),
+        Err(CallError::Closed) => Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            format!("{RUNNER_NAME} closed the connection during the handshake"),
+        )),
+        Err(error) => Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+    }
+}
+
+/// Performs the `initialize` handshake and tells the runner whether to keep running, giving up
+/// after [`HANDSHAKE_TIMEOUT`].
+async fn introduce(
+    connection: &Connection,
+    keep_running: bool,
+) -> io::Result<Result<(), CallError>> {
+    let calls = async {
+        connection.initialize().await?;
+        local_runner::set_keep_running(connection, keep_running).await
+    };
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, calls)
         .await
         .map_err(|_| {
             io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("{RUNNER_NAME} did not answer the handshake in time"),
             )
-        })?
-        .map_err(io::Error::other)
+        })
 }
 
-/// Shows the outcome of connecting to the local runner on `endpoint`.
+/// Whether the runner is from another version of Hexe: it speaks another protocol version, or it
+/// does not know a method this client needs, such as `lifetime/setKeepRunning`.
+fn is_outdated(error: &ErrorObject) -> bool {
+    matches!(error.code, UNSUPPORTED_PROTOCOL_VERSION | METHOD_NOT_FOUND)
+}
+
+/// The error for a runner from another version of Hexe. It is not stopped: another app may use
+/// it and its sessions. A retry cannot fix this, so the error has the kind `Unsupported`.
+fn outdated(runner: Option<i32>, error: &ErrorObject) -> io::Error {
+    let process = runner.map_or_else(String::new, |pid| format!(" (process {pid})"));
+    let stop = runner.map_or_else(
+        || format!("stop {RUNNER_NAME}"),
+        |pid| format!("stop it with `kill {pid}`"),
+    );
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "{RUNNER_NAME}{process} is from another version of Hexe ({error}). Quit the Hexe app \
+             that uses it, or {stop}, then start Hexe again."
+        ),
+    )
+}
+
+/// Whether a second try can succeed: only after the runner went away or closed the connection.
+/// Other failures, such as an unsafe socket directory, a timeout or a runner from another version,
+/// would only fail again.
+fn is_worth_retrying(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
+}
+
+/// Shows the outcome of connecting to the local runner on `endpoint`, and tells a connected
+/// runner whether to keep running.
 fn apply_local_runner(outcome: io::Result<Connection>, endpoint: Entity<Endpoint>, cx: &mut App) {
     let connection = match outcome {
         Ok(connection) => connection,
@@ -183,7 +313,11 @@ fn apply_local_runner(outcome: io::Result<Connection>, endpoint: Entity<Endpoint
         }
     };
     watch_for_close(endpoint.clone(), connection.clone(), cx);
-    update_endpoint(&endpoint, cx, |endpoint| endpoint.connected(connection));
+    endpoint.update(cx, |endpoint, cx| {
+        endpoint.connected(connection);
+        endpoint.send_keep_running(cx);
+        cx.notify();
+    });
 }
 
 /// Marks `endpoint` as failed when the endpoint closes `connection`.
@@ -401,6 +535,8 @@ mod tests {
     use tokio::io::Lines;
     use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     /// The endpoint side of a connection: reads requests and writes responses.
@@ -599,6 +735,105 @@ mod tests {
         assert!(matches!(result, Err(CallError::Closed)));
     }
 
+    /// A runner that is stopping: it lets the probe in, closes the next connection before the
+    /// handshake, and a new runner then answers on the same path.
+    fn runner_replaced_after_the_probe(socket: &Path) -> thread::JoinHandle<()> {
+        let stopping = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        let socket = socket.to_owned();
+        thread::spawn(move || {
+            drop(stopping.accept().unwrap());
+            let closed_early = stopping.accept().unwrap();
+            std::fs::remove_file(&socket).unwrap();
+            let replacement = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            drop(closed_early);
+            drop(stopping);
+            drop(replacement.accept().unwrap());
+            answer_initialize(replacement.accept().unwrap().0);
+        })
+    }
+
+    /// Answers the `initialize` request on `stream`, then the `lifetime/setKeepRunning` request.
+    fn answer_initialize(stream: std::os::unix::net::UnixStream) {
+        let initialize = InitializeResult {
+            protocol_version: PROTOCOL_VERSION,
+            server_name: RUNNER_NAME.into(),
+        };
+        let results = [serde_json::to_value(initialize).unwrap(), json!({})];
+        answer_requests(stream, results.map(Ok));
+    }
+
+    /// Answers one request on `stream` with each of `results`, in order.
+    fn answer_requests<const N: usize>(
+        stream: std::os::unix::net::UnixStream,
+        results: [Result<Value, ErrorObject>; N],
+    ) {
+        use std::io::{BufRead, Write};
+        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        for result in results {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let request: Request = serde_json::from_str(&line).unwrap();
+            let response = Response::new(Some(request.id), result);
+            writeln!(writer, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_runner_of_another_version_is_outdated() {
+        let other_version = ErrorObject::new(UNSUPPORTED_PROTOCOL_VERSION, "v2");
+        let unknown_method = ErrorObject::new(METHOD_NOT_FOUND, "lifetime/setKeepRunning");
+        let other_error = ErrorObject::new(-32001, "something else");
+
+        let outdated = [&other_version, &unknown_method, &other_error].map(is_outdated);
+
+        assert_eq!(outdated, [true, true, false]);
+    }
+
+    #[test]
+    fn an_outdated_runner_is_reported_with_how_to_stop_it() {
+        let error = outdated(
+            Some(42),
+            &ErrorObject::new(METHOD_NOT_FOUND, "unknown method"),
+        );
+
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(!is_worth_retrying(&error));
+        assert!(error.to_string().contains("kill 42"));
+    }
+
+    #[test]
+    fn only_a_runner_that_went_away_is_worth_a_second_try() {
+        let kinds = [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::Unsupported,
+            io::ErrorKind::InvalidData,
+        ];
+
+        let retried = kinds.map(|kind| is_worth_retrying(&io::Error::from(kind)));
+
+        assert_eq!(retried, [true, true, true, false, false, false, false]);
+    }
+
+    #[tokio::test]
+    async fn connect_with_retry_reaches_the_runner_that_replaces_a_stopping_one() {
+        let dir = std::env::temp_dir().join(format!("hexe-rpc-retry-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.join(hexe_shared::RUNNER_SOCKET_FILE);
+        let runner = runner_replaced_after_the_probe(&socket);
+
+        let result = connect_with_retry(&socket, false).await;
+
+        assert!(result.is_ok(), "{result:?}");
+        runner.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn runtime_runs_futures_on_its_own_thread() {
         let runtime = Runtime::start().unwrap();
@@ -620,7 +855,7 @@ mod tests {
             })
             .blocking_recv()
             .unwrap();
-        let mut endpoint = Endpoint::connecting(RUNNER_NAME);
+        let mut endpoint = Endpoint::connecting(RUNNER_NAME, false);
         endpoint.connected(connection);
 
         endpoint.failed("gone");
