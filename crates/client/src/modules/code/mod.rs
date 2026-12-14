@@ -18,9 +18,10 @@ pub struct CodeModule {
 }
 
 impl CodeModule {
-    /// Hexe Code with its features, which reach the runner through `runner`.
+    /// Hexe Code with its features, which reach the runner through `runner`, and their keys.
     pub fn new(runner: Entity<Endpoint>, cx: &mut App) -> Self {
         let (session_list, sessions_pane) = sessions::views(runner, cx);
+        sessions::bind_keys(&sessions_pane, cx);
         Self {
             session_list,
             sessions_pane,

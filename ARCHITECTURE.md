@@ -73,6 +73,7 @@ The client is one window. A narrow **module rail** switches between modules. Eac
 
 - `shell/` owns the window, the module rail, which module is active, the layout and global keybindings. It contains no feature logic and no knowledge of features.
 - `modules/<module>/mod.rs` is the module's root. It gives the shell the module's name, icon, sidebar and main pane, and it composes the module's features. The shell sees only this root.
+- A module root can bind app-level shortcuts of its own features, such as cmd-n for a new session.
 - Suite-wide features that belong to no module (settings) live in `client/src/features/`.
 
 ### The runner and its connection

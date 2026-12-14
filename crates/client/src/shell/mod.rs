@@ -214,7 +214,7 @@ impl Shell {
                 Sidebar::new()
                     .collapsible(SidebarCollapsible::None)
                     .border_r_1()
-                    .border_color(cx.theme().sidebar_border)
+                    .border_color(cx.theme().border)
                     .child(module.sidebar(window, cx)),
             )
             .child(

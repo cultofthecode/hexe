@@ -46,8 +46,9 @@ const START_SESSION_KEYS: &str = if cfg!(target_os = "macos") {
 
 /// Binds secondary-n to show the new-session form from anywhere in the window, and
 /// secondary-enter to start the session from the form. The form shows through an app-level
-/// handler, so the shortcut works wherever the focus is.
-pub fn bind_keys(state: Entity<SessionsState>, cx: &mut App) {
+/// handler on the state of `pane`, so the shortcut works wherever the focus is.
+pub fn bind_keys(pane: &Entity<SessionsPaneView>, cx: &mut App) {
+    let state = pane.read(cx).state.clone();
     cx.bind_keys([
         KeyBinding::new("secondary-n", ShowNewSessionForm, None),
         KeyBinding::new("secondary-enter", StartSession, Some(NEW_SESSION_CONTEXT)),
@@ -111,7 +112,7 @@ impl NewSessionView {
 
     /// Asks the runner to start the session with `params` and shows the outcome when it
     /// answers, however long that takes. A started session clears the first message, so a second
-    /// Start does not start the same session again. Then shows the session's events as they
+    /// send does not start the same session again. Then shows the session's events as they
     /// arrive.
     fn start_in_background(
         &self,
@@ -201,7 +202,7 @@ impl NewSessionView {
     }
 
     /// The chip that shows the project folder and opens the folder picker.
-    fn folder_chip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn folder_chip(&self, cx: &Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let label = folder_chip_label(&self.project_path.read(cx).text());
         Popover::new()
@@ -266,7 +267,7 @@ impl NewSessionView {
             .child(
                 InputGroupAddon::new()
                     .align(InputGroupAddonAlign::BlockEnd)
-                    .child(Kbd::new().ml_auto().child(START_SESSION_KEYS))
+                    .child(Kbd::new().ml_auto().mr_2().child(START_SESSION_KEYS))
                     .child(self.start_button(is_starting)),
             )
     }
@@ -381,7 +382,7 @@ fn show_error(state: &Entity<SessionsState>, message: String, cx: &mut App) {
     });
 }
 
-/// The notice that the runner has not answered the start yet, and why Start stays off.
+/// The notice that the runner has not answered the start yet, and why Send stays off.
 fn slow_start_alert() -> impl IntoElement {
     Alert::new()
         .icon(Icon::new(IconName::Clock))
@@ -676,15 +677,15 @@ impl Render for SessionOutputView {
         let Some(session) = self.state.read(cx).selected_session() else {
             return div().into_any_element();
         };
-        let prompt = MessageScrollerItem::new().child(prompt_message(&session.prompt));
+        let prompt = output_item(prompt_message(&session.prompt));
         let rows: Vec<_> = std::iter::once(prompt)
             .chain(
                 session
                     .output
                     .iter()
-                    .map(|entry| MessageScrollerItem::new().child(output_row(entry, cx))),
+                    .map(|entry| output_item(output_row(entry, cx))),
             )
-            .chain(end_alert(session.status).map(|alert| MessageScrollerItem::new().child(alert)))
+            .chain(end_alert(session.status).map(output_item))
             .collect();
         div()
             .flex()
@@ -695,15 +696,7 @@ impl Render for SessionOutputView {
                 div().flex_1().min_h_0().child(
                     MessageScroller::new()
                         .state(&scroller)
-                        .child(
-                            MessageScrollerContent::new()
-                                .w_full()
-                                .max_w(CONTENT_WIDTH)
-                                .mx_auto()
-                                .p_6()
-                                .gap_3()
-                                .children(rows),
-                        )
+                        .child(MessageScrollerContent::new().p_6().gap_3().children(rows))
                         .child(MessageScrollerButton::new()),
                 ),
             )
@@ -748,6 +741,16 @@ fn status_badge(status: SessionStatus) -> Badge {
     }
 }
 
+/// A row of the output with `child` in a column centered in the pane, at most
+/// [`CONTENT_WIDTH`] wide. The column grows from a zero basis, so its content wraps at the
+/// width of the pane, not at the width of its text.
+fn output_item(child: impl IntoElement) -> MessageScrollerItem {
+    MessageScrollerItem::new()
+        .flex()
+        .justify_center()
+        .child(div().flex_1().min_w_0().max_w(CONTENT_WIDTH).child(child))
+}
+
 /// The first message of a session, as the user's message at the end of the conversation.
 fn prompt_message(prompt: &str) -> impl IntoElement {
     Message::new().align(MessageAlign::End).child(
@@ -781,7 +784,7 @@ fn output_row(entry: &OutputEntry, cx: &App) -> impl IntoElement {
     }
 }
 
-/// A compact muted row in the mono font with a terminal icon, for a tool call.
+/// A compact muted row in the mono font with a terminal icon, for a tool call, cut to one line.
 fn tool_call_row(text: String, theme: &Theme) -> Div {
     div()
         .flex()
@@ -796,7 +799,7 @@ fn tool_call_row(text: String, theme: &Theme) -> Div {
                 .flex_none()
                 .mt_0p5(),
         )
-        .child(div().min_w_0().child(text))
+        .child(div().flex_1().min_w_0().truncate().child(text))
 }
 
 /// The alert at the end of the output that says how the session ended, or `None` while it runs.
