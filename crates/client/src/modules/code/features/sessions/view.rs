@@ -74,7 +74,9 @@ impl NewSessionView {
     }
 
     /// Asks the runner to start the session with `params` and shows the outcome when it
-    /// answers, however long that takes. Then shows the session's events as they arrive.
+    /// answers, however long that takes. A started session clears the first message, so a second
+    /// Start does not start the same session again. Then shows the session's events as they
+    /// arrive.
     fn start_in_background(
         &self,
         start: StartId,
@@ -82,10 +84,11 @@ impl NewSessionView {
         cx: &mut Context<Self>,
     ) {
         let connection = self.runner.read(cx).connection().cloned();
-        let state = self.state.clone();
+        let (state, prompt) = (self.state.clone(), self.prompt.clone());
         cx.spawn(async move |_, cx| {
             let started = handler::start_session(connection, &params).await;
             if let Some(events) = apply_start(&state, start, params, started, cx) {
+                prompt.update(cx, |prompt, cx| prompt.set_text("", cx)).ok();
                 show_events(&state, events, cx).await;
             }
         })

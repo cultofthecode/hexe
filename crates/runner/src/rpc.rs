@@ -8,6 +8,7 @@ use hexe_shared::protocol::{
     INITIALIZE, InitializeParams, InitializeResult, PROTOCOL_VERSION, UNSUPPORTED_PROTOCOL_VERSION,
 };
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
 use tokio::sync::{Notify, mpsc};
@@ -24,6 +25,7 @@ pub(crate) const NOTIFICATION_BACKLOG: usize = 1024;
 pub(crate) struct Notifier {
     lines: mpsc::Sender<String>,
     overflow: Arc<Notify>,
+    overflowed: Arc<AtomicBool>,
 }
 
 impl Notifier {
@@ -32,15 +34,26 @@ impl Notifier {
     /// can close instead of keeping ever more lines for a client that does not read.
     pub(crate) fn new(overflow: Arc<Notify>) -> (Self, mpsc::Receiver<String>) {
         let (lines, notifications) = mpsc::channel(NOTIFICATION_BACKLOG);
-        (Self { lines, overflow }, notifications)
+        let notifier = Self {
+            lines,
+            overflow,
+            overflowed: Arc::default(),
+        };
+        (notifier, notifications)
     }
 
-    /// Sends the notification `method` with `params`. Does nothing once the client has gone.
+    /// Sends the notification `method` with `params`. Does nothing once the client has gone, or
+    /// once the backlog was full, so the client gets the notifications up to the first one that
+    /// did not fit and none after it, never a stream with a gap.
     pub(crate) fn notify(&self, method: &str, params: Value) {
+        if self.overflowed.load(Ordering::Relaxed) {
+            return;
+        }
         let notification = Notification::new(method, params);
         let line = serde_json::to_string(&notification)
             .expect("invariant: a notification of JSON values always serializes");
         if let Err(mpsc::error::TrySendError::Full(_)) = self.lines.try_send(line + "\n") {
+            self.overflowed.store(true, Ordering::Relaxed);
             self.overflow.notify_one();
         }
     }
@@ -120,6 +133,24 @@ mod tests {
         timeout(Duration::from_secs(5), overflow.notified())
             .await
             .expect("no overflow was signalled");
+    }
+
+    #[tokio::test]
+    async fn no_notification_is_taken_after_an_overflow_even_when_room_frees_up() {
+        let (notifier, mut notifications) = Notifier::new(Arc::new(Notify::new()));
+        for _ in 0..=NOTIFICATION_BACKLOG {
+            notifier.notify("sessions/event", Value::Null);
+        }
+
+        notifications.recv().await.unwrap();
+        notifier.notify("sessions/event", Value::from("late"));
+
+        let mut taken = Vec::new();
+        while let Ok(line) = notifications.try_recv() {
+            taken.push(line);
+        }
+        assert_eq!(taken.len(), NOTIFICATION_BACKLOG - 1);
+        assert!(taken.iter().all(|line| !line.contains("late")));
     }
 
     #[tokio::test]

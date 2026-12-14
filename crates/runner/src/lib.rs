@@ -13,9 +13,11 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::Notify;
 use tokio::sync::mpsc::{self, Receiver, Sender};
+use tokio::sync::{Notify, oneshot};
+use tokio::task::JoinHandle;
 use tokio::time::sleep;
+use tokio::time::timeout;
 
 use features::lifetime::{Connected, Lifetime};
 use features::sessions::Sessions;
@@ -27,6 +29,10 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// How many lines wait for a connection's writer. A response waits for room; the notifications
 /// wait in their own backlog (see [`rpc::NOTIFICATION_BACKLOG`]).
 const OUTGOING_CAPACITY: usize = 64;
+
+/// How long the writer of a connection that falls behind may take to finish the line it writes
+/// before it is cut off. A client that does not read can block a write forever.
+const WRITER_STOP_LIMIT: Duration = Duration::from_secs(5);
 
 /// How long a runner with `keepRunning` off waits without a client before it stops. Long enough
 /// for a client to connect after it started the runner, or to reconnect.
@@ -81,18 +87,30 @@ async fn wait_after_accept_error(error: &std::io::Error) {
 async fn handle_connection(connection: UnixStream, sessions: Sessions, connected: Connected) {
     let (reader, writer) = connection.into_split();
     let (outgoing, to_write) = mpsc::channel(OUTGOING_CAPACITY);
-    let mut writing = tokio::spawn(write_lines(writer, to_write));
+    let (stop, stopped) = oneshot::channel();
+    let mut writing = tokio::spawn(write_lines(writer, to_write, stopped));
     let overflow = Arc::new(Notify::new());
     let requests_then_writes = async {
         answer_requests(reader, &sessions, connected.lifetime(), outgoing, &overflow).await;
         (&mut writing).await.ok();
     };
-    tokio::select! {
-        () = requests_then_writes => {}
-        () = overflow.notified() => {
-            eprintln!("closing a connection whose client does not read its notifications");
-            writing.abort();
-        }
+    let overflowed = tokio::select! {
+        () = requests_then_writes => false,
+        () = overflow.notified() => true,
+    };
+    if overflowed {
+        stop_writer(writing, stop).await;
+    }
+}
+
+/// Asks the writer of a connection that fell behind to stop after the line it writes, so the
+/// client never gets half a line. Cuts it off when that line does not finish within
+/// [`WRITER_STOP_LIMIT`].
+async fn stop_writer(mut writing: JoinHandle<()>, stop: oneshot::Sender<()>) {
+    eprintln!("closing a connection whose client does not read its notifications");
+    stop.send(()).ok();
+    if timeout(WRITER_STOP_LIMIT, &mut writing).await.is_err() {
+        writing.abort();
     }
 }
 
@@ -142,9 +160,20 @@ async fn pass_on(mut lines: Receiver<String>, outgoing: Sender<String>) {
     }
 }
 
-/// Writes each line to the client until a write fails or no more lines come.
-async fn write_lines(mut writer: OwnedWriteHalf, mut lines: Receiver<String>) {
-    while let Some(line) = lines.recv().await {
+/// Writes each line to the client until a write fails, no more lines come, or `stop` resolves.
+/// It only stops between lines.
+async fn write_lines(
+    mut writer: OwnedWriteHalf,
+    mut lines: Receiver<String>,
+    mut stop: oneshot::Receiver<()>,
+) {
+    loop {
+        let line = tokio::select! {
+            biased;
+            _ = &mut stop => break,
+            line = lines.recv() => line,
+        };
+        let Some(line) = line else { break };
         if writer.write_all(line.as_bytes()).await.is_err() {
             break;
         }

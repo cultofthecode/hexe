@@ -291,7 +291,7 @@ async fn message_numbers_until_closed_or_exited(
     let mut numbers = Vec::new();
     loop {
         let line = next_line(connection).await;
-        if line.is_empty() {
+        if !line.ends_with('\n') {
             return numbers;
         }
         match session_event(&line).event.kind {
