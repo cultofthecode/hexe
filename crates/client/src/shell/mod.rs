@@ -6,9 +6,8 @@ mod runner_status;
 use std::fmt::Debug;
 
 use gpui::{
-    AnyElement, AnyView, App, Bounds, Context, Entity, FontWeight, IntoElement, KeyBinding, Pixels,
-    Render, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*,
-    px, size,
+    AnyElement, AnyView, App, Bounds, Context, Entity, IntoElement, KeyBinding, Pixels, Render,
+    SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 use hexe_shared::APP_NAME;
 use rustcn::prelude::*;
@@ -26,13 +25,13 @@ const EXIT_ON_SECOND_SIGNAL: i32 = 1;
 /// The width of the module rail.
 const RAIL_WIDTH: Pixels = px(48.);
 
-/// The height of the header above the main pane and of the status bar.
-const HEADER_HEIGHT: Pixels = px(48.);
+/// The height of the status bar.
+const STATUS_BAR_HEIGHT: Pixels = px(32.);
 
 /// What the shell needs from a module: its place on the rail, its sidebar and its main pane.
 /// Each module's root implements it.
 pub trait Module: Debug {
-    /// The name shown on the rail and above the main pane.
+    /// The name shown in the tooltip of its rail button.
     fn name(&self) -> SharedString;
 
     /// The icon of the module on the rail.
@@ -143,7 +142,6 @@ struct Shell {
     modules: Vec<Box<dyn Module>>,
     rail_footer: AnyView,
     active: usize,
-    sidebar_open: bool,
     runner: Entity<Endpoint>,
 }
 
@@ -160,7 +158,6 @@ impl Shell {
             modules,
             rail_footer,
             active: 0,
-            sidebar_open: true,
             runner,
         }
     }
@@ -168,12 +165,6 @@ impl Shell {
     /// Shows the module at `index`.
     fn activate(&mut self, index: usize, cx: &mut Context<Self>) {
         self.active = index;
-        cx.notify();
-    }
-
-    /// Opens or collapses the sidebar of the active module.
-    fn set_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        self.sidebar_open = open;
         cx.notify();
     }
 
@@ -213,29 +204,28 @@ impl Shell {
             .into_any_element()
     }
 
-    /// The active module: its sidebar, and its main pane below a header.
+    /// The active module: its sidebar, which is always open, and its main pane.
     fn active_module(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let module = &self.modules[self.active];
-        let shell = cx.entity();
         SidebarProvider::new()
             .flex_1()
             .min_w_0()
-            .open(self.sidebar_open)
-            .on_open_change(move |open, _, cx| {
-                shell.update(cx, |shell, cx| shell.set_sidebar_open(open, cx))
-            })
-            .sidebar(Sidebar::new().child(module.sidebar(window, cx)))
+            .sidebar(
+                Sidebar::new()
+                    .collapsible(SidebarCollapsible::None)
+                    .border_r_1()
+                    .border_color(cx.theme().border)
+                    .child(module.sidebar(window, cx)),
+            )
             .child(
-                SidebarInset::new()
-                    .child(module_header(module.name(), cx))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .child(module.main_pane(window, cx)),
-                    ),
+                SidebarInset::new().child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .child(module.main_pane(window, cx)),
+                ),
             )
     }
 
@@ -246,7 +236,7 @@ impl Shell {
             .flex()
             .flex_none()
             .items_center()
-            .h(HEADER_HEIGHT / 1.5)
+            .h(STATUS_BAR_HEIGHT)
             .px_3()
             .border_t_1()
             .border_color(theme.border)
@@ -255,32 +245,6 @@ impl Shell {
             .text_color(theme.muted_foreground)
             .child(runner_status::view(self.runner.read(cx)))
     }
-}
-
-/// The header above the main pane: the sidebar toggle and the module name.
-fn module_header(name: SharedString, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap_2()
-        .h(HEADER_HEIGHT)
-        .px_4()
-        .border_b_1()
-        .border_color(theme.border)
-        .child(SidebarTrigger::new())
-        .child(
-            Separator::new()
-                .orientation(SeparatorOrientation::Vertical)
-                .h_4(),
-        )
-        .child(
-            div()
-                .text_size(theme.text_base)
-                .font_weight(FontWeight::MEDIUM)
-                .child(name),
-        )
 }
 
 impl Render for Shell {

@@ -1,5 +1,5 @@
-//! The actions of the sessions slice. The buttons of the new-session form and of the session list
-//! dispatch them.
+//! The actions of the sessions slice. The buttons and keys of the new-session form and of the
+//! session list dispatch them.
 
 use gpui::Action;
 

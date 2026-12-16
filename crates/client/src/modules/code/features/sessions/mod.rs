@@ -11,7 +11,7 @@ use gpui::{App, AppContext, Entity};
 use crate::rpc::Endpoint;
 use state::SessionsState;
 use view::{NewSessionView, SessionOutputView};
-pub use view::{SessionListView, SessionsPaneView};
+pub use view::{SessionListView, SessionsPaneView, bind_keys};
 
 /// The session list and the main pane, which share one state and start sessions on `runner`.
 pub fn views(
